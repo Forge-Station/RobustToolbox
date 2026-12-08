@@ -281,6 +281,13 @@ namespace Robust.Shared
             CVarDef.Create("net.pvs_async", true, CVar.ARCHIVE | CVar.SERVERONLY);
 
         /// <summary>
+        /// Forge-Change: record allocation call stacks of pooled memory streams so leaks can be traced in the log.
+        /// Expensive, only enable while hunting a leak.
+        /// </summary>
+        public static readonly CVarDef<bool> NetMemStreamCallStacks =
+            CVarDef.Create("net.memstream_callstacks", false, CVar.SERVERONLY);
+
+        /// <summary>
         /// View size to take for PVS calculations, as the size of the sides of a square centered on the view points of
         /// clients. See also <see cref="NetPvsPriorityRange"/>.
         /// </summary>

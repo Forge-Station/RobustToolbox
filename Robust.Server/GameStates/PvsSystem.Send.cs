@@ -42,6 +42,10 @@ internal sealed partial class PvsSystem
             if (!data.Session.Channel.IsConnected)
                 return;
 
+            // Forge-Change: serialization failed for this session, nothing to send.
+            if (stateStream == null)
+                return;
+
             DebugTools.AssertNotEqual(stateStream, null);
             var msg = new MsgState
             {

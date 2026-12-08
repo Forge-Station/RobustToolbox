@@ -67,8 +67,24 @@ internal sealed partial class PvsSystem
         // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
         if (data.Session.Channel is not DummyChannel)
         {
+            // Forge-Change: if the previous tick's send was skipped (e.g. an exception between serialize and send),
+            // the old stream is still here. Dispose it instead of leaking it to the finalizer.
+            data.StateStream?.Dispose();
+            data.StateStream = null;
+
             data.StateStream = RobustMemoryManager.GetMemoryStream();
-            _serializer.SerializeDirect(data.StateStream, state);
+            // Forge-Change-Start: don't keep (and later send) a half-written stream if serialization fails.
+            try
+            {
+                _serializer.SerializeDirect(data.StateStream, state);
+            }
+            catch
+            {
+                data.StateStream.Dispose();
+                data.StateStream = null;
+                throw;
+            }
+            // Forge-Change-End
         }
 
         ClearSessionState(data);
