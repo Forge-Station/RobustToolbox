@@ -349,6 +349,39 @@ namespace Robust.UnitTesting.Shared.GameObjects
             Assert.That(list[0], Is.EqualTo(component));
         }
 
+        /// <summary>
+        /// Forge-Change: dense components (Transform / MetaData) of a deleted entity must throw, not read unchecked
+        /// memory from the sparse storage.
+        /// </summary>
+        [Test]
+        public void DeletedEntityDenseComponentThrows()
+        {
+            var (sim, coords) = SimulationFactory();
+            var entMan = sim.Resolve<IEntityManager>();
+            var xformQuery = entMan.GetEntityQuery<TransformComponent>();
+
+            // Fill and empty a whole bucket so its backing array is freed.
+            var entities = new List<EntityUid>();
+            for (var i = 0; i < 1024; i++)
+            {
+                entities.Add(entMan.SpawnAttachedTo(null, coords));
+            }
+
+            foreach (var ent in entities)
+            {
+                entMan.DeleteEntity(ent);
+            }
+
+            foreach (var ent in entities)
+            {
+                Assert.Throws<KeyNotFoundException>(() => entMan.GetComponent<TransformComponent>(ent));
+                Assert.Throws<KeyNotFoundException>(() => entMan.GetComponent<MetaDataComponent>(ent));
+                Assert.Throws<KeyNotFoundException>(() => xformQuery.GetComponent(ent));
+                Assert.Throws<KeyNotFoundException>(() => xformQuery.Get(ent));
+                Assert.That(!entMan.HasComponent<TransformComponent>(ent));
+            }
+        }
+
         private static (ISimulation, EntityCoordinates) SimulationFactory()
         {
             var sim = RobustServerSimulation

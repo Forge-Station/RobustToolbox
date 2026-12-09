@@ -435,7 +435,8 @@ namespace Robust.Shared.GameObjects
             if (denseIndex >= 0)
             {
                 var array = _entTraitJaggedArray[denseIndex];
-                array.EnsureCapacity(uid.Id);
+                // Forge-Change: capacity must cover index uid.Id itself, Add doesn't bounds-check.
+                array.EnsureCapacity(uid.Id + 1);
                 array.Add(uid.Id, component);
             }
 
@@ -852,7 +853,10 @@ namespace Robust.Shared.GameObjects
             if (denseIndex >= 0)
             {
                 var array = _entTraitJaggedArray[denseIndex];
-                array.Remove(entityUid.Id);
+                // Forge-Change: Remove doesn't check the slot. On a freed bucket it writes past the shared empty
+                // array (heap corruption) and drives the bucket count negative.
+                if (array.ContainsKey(entityUid.Id))
+                    array.Remove(entityUid.Id);
             }
 
 
@@ -995,8 +999,18 @@ namespace Robust.Shared.GameObjects
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public T GetComponent<T>(EntityUid uid) where T : IComponent
         {
+            // Forge-Change: SparseJaggedArray's indexer is unchecked, a missing / deleted entity read garbage memory
+            // (AccessViolationException on the cast). Use the checked lookup and throw like the dictionary path.
             if (CompIdx.GetDense<T>())
-                return (T) _entTraitJaggedArray[DenseComponent<T>.Index][uid.Id];
+            {
+                if (_entTraitJaggedArray[DenseComponent<T>.Index].TryGetValue(uid.Id, out IComponent denseComp)
+                    && !denseComp.Deleted)
+                {
+                    return (T) denseComp;
+                }
+
+                throw new KeyNotFoundException($"Entity {uid} does not have a component of type {typeof(T)}");
+            }
 
             var dict = _entTraitArray[CompIdx.ArrayIndex<T>()];
             DebugTools.Assert(dict != null, $"Unknown component: {typeof(T).Name}");
@@ -2079,8 +2093,14 @@ namespace Robust.Shared.GameObjects
         [Pure]
         public TComp1 GetComponent(EntityUid uid)
         {
+            // Forge-Change: checked dense lookup, see EntityManager.GetComponent<T>.
             if (_jaggedArray != null)
-                return (TComp1) _jaggedArray[uid.Id];
+            {
+                if (_jaggedArray.TryGetValue(uid.Id, out IComponent denseComp) && !denseComp.Deleted)
+                    return (TComp1) denseComp;
+
+                throw new KeyNotFoundException($"Entity {uid} does not have a component of type {typeof(TComp1)}");
+            }
 
             if (_traitDict.TryGetValue(uid, out var comp) && !comp.Deleted)
                 return (TComp1) comp;
@@ -2092,8 +2112,14 @@ namespace Robust.Shared.GameObjects
         [MethodImpl(MethodImplOptions.AggressiveInlining), Pure]
         public Entity<TComp1> Get(EntityUid uid)
         {
+            // Forge-Change: checked dense lookup, see EntityManager.GetComponent<T>.
             if (_jaggedArray != null)
-                return new Entity<TComp1>(uid, (TComp1) _jaggedArray[uid.Id]);
+            {
+                if (_jaggedArray.TryGetValue(uid.Id, out IComponent denseComp) && !denseComp.Deleted)
+                    return new Entity<TComp1>(uid, (TComp1) denseComp);
+
+                throw new KeyNotFoundException($"Entity {uid} does not have a component of type {typeof(TComp1)}");
+            }
 
             if (_traitDict.TryGetValue(uid, out var comp) && !comp.Deleted)
                 return new Entity<TComp1>(uid, (TComp1) comp);
