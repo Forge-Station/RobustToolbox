@@ -123,15 +123,15 @@ namespace Robust.Shared.Network
 
         private readonly Dictionary<Type, long> _bandwidthUsage = new();
 
-        [Dependency] private readonly IRobustSerializer _serializer = default!;
-        [Dependency] private readonly IConfigurationManagerInternal _config = default!;
-        [Dependency] private readonly IAuthManager _authManager = default!;
-        [Dependency] private readonly IGameTiming _timing = default!;
-        [Dependency] private readonly ILogManager _logMan = default!;
-        [Dependency] private readonly ProfManager _prof = default!;
-        [Dependency] private readonly HttpClientHolder _http = default!;
-        [Dependency] private readonly IHWId _hwId = default!;
-        [Dependency] private readonly ITransferManager _transfer = default!;
+        [Dependency] private IRobustSerializer _serializer = default!;
+        [Dependency] private IConfigurationManagerInternal _config = default!;
+        [Dependency] private IAuthManager _authManager = default!;
+        [Dependency] private IGameTiming _timing = default!;
+        [Dependency] private ILogManager _logMan = default!;
+        [Dependency] private ProfManager _prof = default!;
+        [Dependency] private HttpClientHolder _http = default!;
+        [Dependency] private IHWId _hwId = default!;
+        [Dependency] private ITransferManager _transfer = default!;
 
         /// <summary>
         ///     Whether we bother to log problematic packets. Set by <see cref="CVars.NetLogging"/>.
@@ -154,7 +154,7 @@ namespace Robust.Shared.Network
         private readonly List<NetPeerData> _netPeers = new();
 
         // Client connect happens during status changed and such callbacks, so we need to defer deletion of these.
-        private readonly List<NetPeer> _toCleanNetPeers = new();
+        private readonly ConcurrentQueue<NetPeer> _toCleanNetPeers = new();
 
         private readonly Dictionary<NetConnection, TaskCompletionSource<object?>> _awaitingDisconnect
             = new();
@@ -165,7 +165,7 @@ namespace Robust.Shared.Network
         private ISawmill _loggerPacket = default!;
         private ISawmill _authLogger = default!;
 
-        private readonly ConcurrentDictionary<IPAddress, (int TotalCount, DateTime LastSeen)> _decryptFailCounts = new();
+        private readonly ConcurrentDictionary<IPAddress, DecryptFailRecord> _decryptFailCounts = new(); // Forge-Change
         private readonly ConcurrentDictionary<IPAddress, (DateTime NextLogAt, int SuppressedCount, DateTime LastSeen)> _decryptFailLogState = new(); // Forge-Change
         private DateTime _lastDecryptFailCleanup = DateTime.UtcNow;
 
@@ -291,6 +291,18 @@ namespace Robust.Shared.Network
 
             _config.OnValueChanged(CVars.NetLidgrenLogWarning, LidgrenLogWarningChanged);
             _config.OnValueChanged(CVars.NetLidgrenLogError, LidgrenLogErrorChanged);
+            _config.OnValueChanged(CVars.NetLidgrenLogRateLimit, LidgrenLogRateLimitChanged);
+            _config.OnValueChanged(CVars.NetLidgrenLogRateLimitTargets, LidgrenLogRateLimitTargetsChanged);
+            _config.OnValueChanged(CVars.NetLidgrenLogRateLimitBurst, LidgrenLogRateLimitBurstChanged);
+            _config.OnValueChanged(CVars.NetLidgrenLogRateLimitWindow, LidgrenLogRateLimitWindowChanged);
+            _config.OnValueChanged(CVars.NetConnectionTimeout, ConnectionTimeoutChanged);
+            _config.OnValueChanged(CVars.NetMaxIpConnections, MaxIpConnectionsChanged);
+            _config.OnValueChanged(CVars.NetMaxRapidConnections, MaxRapidConnectionsChanged);
+            _config.OnValueChanged(CVars.NetSendConnectionRejectionReasons, SendConnectionRejectionReasonsChanged);
+            _config.OnValueChanged(CVars.NetRapidConnectionWindow, RapidConnectionWindowChanged);
+            _config.OnValueChanged(CVars.NetRapidConnectionDecay, RapidConnectionDecayChanged);
+            _config.OnValueChanged(CVars.NetMaxFragmentReassemblyBytesPerConnection, MaxFragmentReassemblyBytesPerConnectionChanged);
+            _config.OnValueChanged(CVars.NetFragmentGroupTimeout, FragmentGroupTimeoutChanged);
 
             _config.OnValueChanged(CVars.NetVerbose, NetVerboseChanged);
             _config.OnValueChanged(CVars.NetLogging, NetLoggingChanged);
@@ -335,6 +347,102 @@ namespace Robust.Shared.Network
             foreach (var netPeer in _netPeers)
             {
                 netPeer.Peer.Configuration.SetMessageTypeEnabled(NetIncomingMessageType.ErrorMessage, newValue);
+            }
+        }
+
+        private void LidgrenLogRateLimitChanged(bool newValue)
+        {
+            foreach (var netPeer in _netPeers)
+            {
+                netPeer.Peer.Configuration.LogRateLimiterEnabled = newValue;
+            }
+        }
+
+        private void LidgrenLogRateLimitTargetsChanged(int newValue)
+        {
+            foreach (var netPeer in _netPeers)
+            {
+                netPeer.Peer.Configuration.LogRateLimitTargets = (NetLogRateLimitTarget) newValue;
+            }
+        }
+
+        private void LidgrenLogRateLimitBurstChanged(int newValue)
+        {
+            foreach (var netPeer in _netPeers)
+            {
+                netPeer.Peer.Configuration.LogRateLimitBurst = newValue;
+            }
+        }
+
+        private void LidgrenLogRateLimitWindowChanged(float newValue)
+        {
+            foreach (var netPeer in _netPeers)
+            {
+                netPeer.Peer.Configuration.LogRateLimitWindow = newValue;
+            }
+        }
+
+        private void ConnectionTimeoutChanged(float timeout)
+        {
+            foreach (var netPeer in _netPeers)
+            {
+                netPeer.Peer.Configuration.ConnectionTimeout = timeout;
+            }
+        }
+
+        private void MaxIpConnectionsChanged(int limit)
+        {
+            foreach (var netPeer in _netPeers)
+            {
+                netPeer.Peer.Configuration.MaximumIpConnections = limit;
+            }
+        }
+
+        private void MaxRapidConnectionsChanged(int limit)
+        {
+            foreach (var netPeer in _netPeers)
+            {
+                netPeer.Peer.Configuration.MaximumRapidConnections = limit;
+            }
+        }
+
+        private void SendConnectionRejectionReasonsChanged(bool sendReasons)
+        {
+            foreach (var netPeer in _netPeers)
+            {
+                netPeer.Peer.Configuration.SendConnectionRejectionReasons = sendReasons;
+            }
+        }
+
+        private void RapidConnectionWindowChanged(double time)
+        {
+            foreach (var netPeer in _netPeers)
+            {
+                netPeer.Peer.Configuration.RapidConnectionWindow = time;
+            }
+        }
+
+        private void RapidConnectionDecayChanged(int decay)
+        {
+            foreach (var netPeer in _netPeers)
+            {
+                netPeer.Peer.Configuration.RapidConnectionDecay = decay;
+            }
+        }
+
+        private void MaxFragmentReassemblyBytesPerConnectionChanged(int limit)
+        {
+            foreach (var netPeer in _netPeers)
+            {
+                netPeer.Peer.Configuration.MaximumFragmentReassemblyBytesPerConnection = limit;
+            }
+        }
+
+        private void FragmentGroupTimeoutChanged(float timeout)
+        {
+            foreach (var netPeer in _netPeers)
+            {
+                netPeer.Peer.Configuration.FragmentGroupTimeout = timeout;
             }
         }
 
@@ -433,7 +541,7 @@ namespace Robust.Shared.Network
                 if (UpnpCompatible(config) && upnp)
                     config.EnableUPnP = true;
 
-                var peer = IsServer ? (NetPeer)new NetServer(config) : new NetClient(config);
+                var peer = IsServer ? (NetPeer) new NetServer(config) : new NetClient(config);
                 peer.Start();
                 _netPeers.Add(new NetPeerData(peer));
             }
@@ -511,6 +619,18 @@ namespace Robust.Shared.Network
             _config.UnsubValueChanged(CVars.NetFakeDuplicates, FakeDuplicatesChanged);
             _config.UnsubValueChanged(CVars.NetLidgrenLogWarning, LidgrenLogWarningChanged);
             _config.UnsubValueChanged(CVars.NetLidgrenLogError, LidgrenLogErrorChanged);
+            _config.UnsubValueChanged(CVars.NetLidgrenLogRateLimit, LidgrenLogRateLimitChanged);
+            _config.UnsubValueChanged(CVars.NetLidgrenLogRateLimitTargets, LidgrenLogRateLimitTargetsChanged);
+            _config.UnsubValueChanged(CVars.NetLidgrenLogRateLimitBurst, LidgrenLogRateLimitBurstChanged);
+            _config.UnsubValueChanged(CVars.NetLidgrenLogRateLimitWindow, LidgrenLogRateLimitWindowChanged);
+            _config.UnsubValueChanged(CVars.NetConnectionTimeout, ConnectionTimeoutChanged);
+            _config.UnsubValueChanged(CVars.NetMaxIpConnections, MaxIpConnectionsChanged);
+            _config.UnsubValueChanged(CVars.NetMaxRapidConnections, MaxRapidConnectionsChanged);
+            _config.UnsubValueChanged(CVars.NetSendConnectionRejectionReasons, SendConnectionRejectionReasonsChanged);
+            _config.UnsubValueChanged(CVars.NetRapidConnectionWindow, RapidConnectionWindowChanged);
+            _config.UnsubValueChanged(CVars.NetRapidConnectionDecay, RapidConnectionDecayChanged);
+            _config.UnsubValueChanged(CVars.NetMaxFragmentReassemblyBytesPerConnection, MaxFragmentReassemblyBytesPerConnectionChanged);
+            _config.UnsubValueChanged(CVars.NetFragmentGroupTimeout, FragmentGroupTimeoutChanged);
 
             _serializer.ClientHandshakeComplete -= OnSerializerOnClientHandshakeComplete;
 
@@ -538,12 +658,71 @@ namespace Robust.Shared.Network
             var intervalMinutes = _config.GetCVar(CVars.NetDecryptFailCleanupInterval);
             if ((now - _lastDecryptFailCleanup).TotalMinutes < intervalMinutes) return;
             _lastDecryptFailCleanup = now;
-            foreach (var (ip, (_, lastSeen)) in _decryptFailCounts)
-            { if ((now - lastSeen).TotalMinutes >= intervalMinutes) _decryptFailCounts.TryRemove(ip, out _); }
+            foreach (var (ip, record) in _decryptFailCounts) // Forge-Change
+            { if ((now - record.LastSeen).TotalMinutes >= intervalMinutes) _decryptFailCounts.TryRemove(ip, out _); }
             foreach (var (ip, (_, _, lastSeen)) in _decryptFailLogState) // Forge-Change
             { if ((now - lastSeen).TotalMinutes >= intervalMinutes) _decryptFailLogState.TryRemove(ip, out _); } // Forge-Change
         }
-        // Forge-Chang-start
+
+        // Forge-Change-start
+        /// <summary>
+        /// Decryption-failure bookkeeping for one IP, as a two-bucket sliding window.
+        /// </summary>
+        /// <remarks>
+        /// A plain cumulative counter never decayed, so a client that tripped the threshold once stayed over
+        /// it for as long as it kept reconnecting - every later failure re-logged and re-kicked it. Here the
+        /// previous bucket is weighted by how far we are into the current one, which approximates a true
+        /// sliding window in O(1) memory and lets an IP fall back under the threshold on its own.
+        /// </remarks>
+        private readonly record struct DecryptFailRecord(
+            DateTime WindowStart,
+            int PreviousCount,
+            int CurrentCount,
+            DateTime LastSeen);
+
+        /// <summary>
+        /// Records one decryption failure for <paramref name="remoteIp"/> and returns the resulting failure
+        /// count over the trailing window.
+        /// </summary>
+        private double RegisterDecryptFailure(IPAddress remoteIp, DateTime now)
+        {
+            var windowSeconds = Math.Max(1, _config.GetCVar(CVars.NetDecryptFailWindow));
+            var window = TimeSpan.FromSeconds(windowSeconds);
+
+            var record = _decryptFailCounts.AddOrUpdate(
+                remoteIp,
+                static (_, arg) => new DecryptFailRecord(arg.Now, 0, 1, arg.Now),
+                static (_, old, arg) => AdvanceDecryptFailWindow(old, arg.Now, arg.Window),
+                (Now: now, Window: window));
+
+            // AdvanceDecryptFailWindow guarantees WindowStart <= now < WindowStart + window, so the elapsed
+            // fraction below is always in [0, 1).
+            var elapsed = (now - record.WindowStart).TotalSeconds / window.TotalSeconds;
+            return record.PreviousCount * (1.0 - Math.Clamp(elapsed, 0.0, 1.0)) + record.CurrentCount;
+        }
+
+        /// <summary>
+        /// Slides <paramref name="old"/> forward to contain <paramref name="now"/> and counts one more failure.
+        /// </summary>
+        private static DecryptFailRecord AdvanceDecryptFailWindow(DecryptFailRecord old, DateTime now, TimeSpan window)
+        {
+            var elapsed = now - old.WindowStart;
+
+            // Clock went backwards (NTP step); treat it as a fresh window rather than trusting stale buckets.
+            if (elapsed < TimeSpan.Zero)
+                return new DecryptFailRecord(now, 0, 1, now);
+
+            // Idle for two or more windows: everything older has fully aged out.
+            if (elapsed >= window + window)
+                return new DecryptFailRecord(now, 0, 1, now);
+
+            // Crossed exactly one boundary: the current bucket becomes the previous one.
+            if (elapsed >= window)
+                return new DecryptFailRecord(old.WindowStart + window, old.CurrentCount, 1, now);
+
+            return old with { CurrentCount = old.CurrentCount + 1, LastSeen = now };
+        }
+
         private static string GetDecryptFailureReason(NetDecryptionFailure failure)
         {
             return failure switch
@@ -688,14 +867,9 @@ namespace Robust.Shared.Network
                 */
             }
 
-            if (_toCleanNetPeers.Count != 0)
+            while (_toCleanNetPeers.TryDequeue(out var peer))
             {
-                foreach (var peer in _toCleanNetPeers)
-                {
-                    _netPeers.RemoveAll(p => p.Peer == peer);
-                }
-
-                _toCleanNetPeers.Clear();
+                _netPeers.RemoveAll(p => p.Peer == peer);
             }
 
             SentMessagesMetrics.IncTo(sentMessages);
@@ -755,6 +929,11 @@ namespace Robust.Shared.Network
                 NetIncomingMessageType.ErrorMessage,
                 _config.GetCVar(CVars.NetLidgrenLogError));
 
+            netConfig.LogRateLimiterEnabled = _config.GetCVar(CVars.NetLidgrenLogRateLimit);
+            netConfig.LogRateLimitTargets = (NetLogRateLimitTarget) _config.GetCVar(CVars.NetLidgrenLogRateLimitTargets);
+            netConfig.LogRateLimitBurst = _config.GetCVar(CVars.NetLidgrenLogRateLimitBurst);
+            netConfig.LogRateLimitWindow = _config.GetCVar(CVars.NetLidgrenLogRateLimitWindow);
+
             var poolSize = _config.GetCVar(CVars.NetPoolSize);
 
             if (poolSize <= 0)
@@ -780,11 +959,15 @@ namespace Robust.Shared.Network
             }
             else
             {
-                netConfig.ConnectionTimeout = _config.GetCVar(CVars.ConnectionTimeout);
                 netConfig.ResendHandshakeInterval = _config.GetCVar(CVars.ResendHandshakeInterval);
                 netConfig.MaximumHandshakeAttempts = _config.GetCVar(CVars.MaximumHandshakeAttempts);
             }
-
+            netConfig.ConnectionTimeout = _config.GetCVar(CVars.NetConnectionTimeout);
+            netConfig.MaximumIpConnections = _config.GetCVar(CVars.NetMaxIpConnections);
+            netConfig.MaximumRapidConnections = _config.GetCVar(CVars.NetMaxRapidConnections);
+            netConfig.SendConnectionRejectionReasons = _config.GetCVar(CVars.NetSendConnectionRejectionReasons);
+            netConfig.RapidConnectionWindow = _config.GetCVar(CVars.NetRapidConnectionWindow);
+            netConfig.RapidConnectionDecay = _config.GetCVar(CVars.NetRapidConnectionDecay);
 
             //Simulate Latency
             netConfig.SimulatedLoss = _config.GetCVar(CVars.NetFakeLoss);
@@ -802,6 +985,8 @@ namespace Robust.Shared.Network
             netConfig.AutoExpandMTU = _config.GetCVar(CVars.NetMtuExpand);
             netConfig.ExpandMTUFrequency = _config.GetCVar(CVars.NetMtuExpandFrequency);
             netConfig.ExpandMTUFailAttempts = _config.GetCVar(CVars.NetMtuExpandFailAttempts);
+            netConfig.MaximumFragmentReassemblyBytesPerConnection = _config.GetCVar(CVars.NetMaxFragmentReassemblyBytesPerConnection);
+            netConfig.FragmentGroupTimeout = _config.GetCVar(CVars.NetFragmentGroupTimeout);
 
             return netConfig;
         }
@@ -876,7 +1061,7 @@ namespace Robust.Shared.Network
             var sender = msg.SenderConnection;
             DebugTools.Assert(sender != null);
 
-            var newStatus = (NetConnectionStatus)msg.ReadByte();
+            var newStatus = (NetConnectionStatus) msg.ReadByte();
             var reason = msg.ReadString();
             _logger.Debug("{ConnectionEndpoint}: Status changed to {ConnectionStatus}, reason: {ConnectionStatusReason}",
                 sender.RemoteEndPoint, newStatus, reason);
@@ -974,7 +1159,7 @@ namespace Robust.Shared.Network
             try
             {
 #endif
-            OnDisconnected(channel, reason);
+                OnDisconnected(channel, reason);
 #if EXCEPTION_TOLERANCE
             }
             catch (Exception e)
@@ -1071,7 +1256,6 @@ namespace Robust.Shared.Network
 
                     // Disconnect but avoid allocating tracking state for unbounded numbers of IPs.
                     if (_decryptFailCounts.Count >= maxTracked && !_decryptFailCounts.ContainsKey(remoteIp))
-                    // Forge-Change-start
                     {
                         if (_logPacketIssues && ShouldLogDecryptFailure(remoteIp, out var suppressedCount))
                         {
@@ -1082,23 +1266,19 @@ namespace Robust.Shared.Network
                         msg.SenderConnection.Disconnect(disconnectReason, false); // Forge-Change
                         return true;
                     }
-                    // Forge-Change-end
-                    var (failCount, _) = _decryptFailCounts.AddOrUpdate(
-                        remoteIp,
-                        _ => (1, now),
-                        (_, old) => (old.TotalCount + 1, now));
-                    // Forge-Change-start
+
+                    var failCount = RegisterDecryptFailure(remoteIp, now); // Forge-Change
                     if (_logPacketIssues && ShouldLogDecryptFailure(remoteIp, out var trackedSuppressedCount))
                     {
                         var suppressed = trackedSuppressedCount > 0 ? $" ({trackedSuppressedCount} similar failures suppressed)" : string.Empty;
-                        _logger.Debug($"{remoteEndPoint}: Rejected encrypted packet ({failureReason}); failCount={failCount}{suppressed}.");
+                        _logger.Debug($"{remoteEndPoint}: Rejected encrypted packet ({failureReason}); failCount={failCount:0.#}{suppressed}.");
                     }
-                    // Forge-Change-end
 
                     var banThreshold = _config.GetCVar(CVars.NetDecryptFailBanThreshold);
                     if (failCount >= banThreshold)
                     {
-                        _authLogger.Warning($"[DECRYPTBAN] {remoteIp} reached {failCount} decryption failures ({failureReason}). Consider banning this IP."); // Forge-Change
+                        var windowSeconds = Math.Max(1, _config.GetCVar(CVars.NetDecryptFailWindow)); // Forge-Change
+                        _authLogger.Warning($"[DECRYPTBAN] {remoteIp} reached {failCount:0.#} decryption failures ({failureReason}) in the last {windowSeconds}s. Consider banning this IP."); // Forge-Change
                         if (_config.GetCVar(CVars.NetDecryptFailKick))
                             msg.SenderConnection.Disconnect(disconnectReason, false); // Forge-Change
                         return true;
@@ -1140,19 +1320,11 @@ namespace Robust.Shared.Network
 
             var type = entry.Type;
 
-            var instance = (NetMessage)Activator.CreateInstance(type)!;
+            var instance = (NetMessage) Activator.CreateInstance(type)!;
             instance.MsgChannel = channel;
 
-#if DEBUG
-
-            if (!_bandwidthUsage.TryGetValue(type, out var bandwidth))
-            {
-                bandwidth = 0;
-            }
-
+            var bandwidth = _bandwidthUsage.GetValueOrDefault(type, 0);
             _bandwidthUsage[type] = bandwidth + msg.LengthBytes;
-
-#endif
 
             try
             {
@@ -1229,7 +1401,7 @@ namespace Robust.Shared.Network
 
             if (rxCallback != null && (accept & thisSide) != 0)
             {
-                data.Callback = msg => rxCallback((T)msg);
+                data.Callback = msg => rxCallback((T) msg);
 
                 if (id != -1)
                     CacheNetMsgIndex(id, name);
@@ -1243,15 +1415,20 @@ namespace Robust.Shared.Network
             return new T();
         }
 
-        private NetOutgoingMessage BuildMessage(NetMessage message, NetPeer peer)
+        private NetOutgoingMessage BuildMessage(NetMessage message, NetChannel channel)
         {
-            var packet = peer.CreateMessage(4);
+            var initialCapacity = message.EstimateBufferSize();
+
+            if (channel.Encryption != null)
+                initialCapacity += NetEncryption.EncryptionOverhead;
+
+            var packet = channel.Connection.Peer.CreateMessage(initialCapacity);
 
             if (!_strings.TryFindStringId(message.MsgName, out int msgId))
                 throw new NetManagerException(
                     $"[NET] No string in table with name {message.MsgName}. Was it registered?");
 
-            packet.Write((byte)msgId);
+            packet.Write((byte) msgId);
             message.WriteToBuffer(packet, _serializer);
             return packet;
         }

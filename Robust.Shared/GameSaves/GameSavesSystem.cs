@@ -23,9 +23,9 @@ namespace Robust.Shared.GameSaves;
 /// </summary>
 public sealed class GameSavesSystem : EntitySystem
 {
-    [Dependency] private readonly IResourceManager _resourceManager = default!;
-    [Dependency] private readonly IConfigurationManager _config = default!;
-    [Dependency] private readonly MapLoaderSystem _mapLoader = default!;
+    [Dependency] private IResourceManager _resourceManager = default!;
+    [Dependency] private IConfigurationManager _config = default!;
+    [Dependency] private MapLoaderSystem _mapLoader = default!;
 
     /// <summary>
     /// File extension for ZSTD-compressed YAML game save files.

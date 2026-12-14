@@ -35,38 +35,8 @@ internal sealed partial class PvsSystem
 
         return pvsSession;
     }
-    internal void ComputeSessionState(PvsSession session)
-    {
-        if (session.Session is null)
-        {
-            // Minimal session update for replay.
-            session.FromTick = session.RequestedFull ? GameTick.Zero : session.LastReceivedAck;
-            session.LastInput = 0;
-            session.LastMessage = 0;
-            session.VisMask = EyeComponent.DefaultVisibilityMask;
 
-            if (CullingEnabled && !session.DisableCulling)
-                GetEntityStates(session);
-            else
-                GetAllEntityStates(session);
-
-            DebugTools.AssertNull(session.State);
-            session.State = new GameState(
-                session.FromTick,
-                _gameTiming.CurTick,
-                0,
-                session.States,
-                session.PlayerStates,
-                _deletedEntities);
-
-            session.ForceSendReliably = false;
-            return;
-        }
-
-        TryComputeSessionState(session);
-    }
-
-    internal bool TryComputeSessionState(PvsSession session)
+    internal GameState ComputeSessionState(PvsSession session)
     {
         UpdateSession(session);
 
@@ -79,20 +49,8 @@ internal sealed partial class PvsSystem
 
         // lastAck varies with each client based on lag and such, we can't just make 1 global state and send it to everyone
 
-        if (_maxEntityStates > 0 && session.States.Count > _maxEntityStates)
-        {
-            Log.Warning(
-                "Skipping PVS state for {0} due to exceeding net.pvs_max_entity_states. Count={1} Limit={2}",
-                session.Session,
-                session.States.Count,
-                _maxEntityStates);
-
-            return false;
-        }
-
         DebugTools.Assert(session.States.Select(x=> x.NetEntity).ToHashSet().Count == session.States.Count);
-        DebugTools.AssertNull(session.State);
-        session.State = new GameState(
+        var state = new GameState(
             session.FromTick,
             _gameTiming.CurTick,
             Math.Max(session.LastInput, session.LastMessage),
@@ -102,17 +60,18 @@ internal sealed partial class PvsSystem
 
         session.ForceSendReliably = session.RequestedFull
                                           || _gameTiming.CurTick > session.LastReceivedAck + (uint) ForceAckThreshold;
-        return true;
+
+        return state;
     }
 
     private void UpdateSession(PvsSession session)
     {
         DebugTools.AssertEqual(session.LeftView.Count, 0);
+        DebugTools.AssertEqual(session.LeftViewChunkEntities.Count, 0);
         DebugTools.AssertEqual(session.PlayerStates.Count, 0);
         DebugTools.AssertEqual(session.States.Count, 0);
         DebugTools.Assert(CullingEnabled && !session.DisableCulling || session.Chunks.Count == 0);
         DebugTools.AssertNull(session.ToSend);
-        DebugTools.AssertNull(session.State);
 
         session.FromTick = session.RequestedFull ? GameTick.Zero : session.LastReceivedAck;
         session.LastInput = _input.GetLastInputCommand(session.Session);
@@ -191,6 +150,9 @@ internal sealed partial class PvsSystem
 
     private void ClearSendHistory(PvsSession session)
     {
+        session.StateStream?.Dispose();
+        session.StateStream = null;
+
         if (session.Overflow != null)
             _entDataListPool.Return(session.Overflow.Value.SentEnts);
         session.Overflow = null;

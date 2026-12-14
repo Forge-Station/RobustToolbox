@@ -26,9 +26,9 @@ public sealed partial class WeldJoint : Joint, IEquatable<WeldJoint>
 {
     private static float WrapAnglePi(float angle) // Lua patch
     {
-        angle = (angle + MathHelper.Pi) % MathHelper.TwoPi;
-        if (angle < 0f) angle += MathHelper.TwoPi;
-        return angle - MathHelper.Pi;
+        angle = (angle + MathF.PI) % MathF.Tau;
+        if (angle < 0f) angle += MathF.Tau;
+        return angle - MathF.PI;
     }
 
     // Shared

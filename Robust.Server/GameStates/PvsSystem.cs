@@ -1,12 +1,11 @@
 using System;
-using System.Collections.Concurrent; // Forge-Change
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading; // Forge-Change
+using System.Threading;
 using Microsoft.Extensions.ObjectPool;
 using Prometheus;
 using Robust.Server.Configuration;
@@ -29,31 +28,25 @@ namespace Robust.Server.GameStates;
 
 internal sealed partial class PvsSystem : EntitySystem
 {
-    private enum PvsParallelMode
-    {
-        Auto = 0,
-        Sequential = 1,
-        Hybrid = 2,
-        Parallel = 3
-    }
-
-    [Dependency] private readonly IConfigurationManager _configManager = default!;
-    [Dependency] private readonly INetworkedMapManager _mapManager = default!;
-    [Dependency] private readonly IServerEntityNetworkManager _netEntMan = default!;
-    [Dependency] private readonly IPlayerManager _playerManager = default!;
-    [Dependency] private readonly IParallelManager _parallelManager = default!;
-    [Dependency] private readonly IServerGameStateManager _serverGameStateManager = default!;
-    [Dependency] private readonly IServerNetConfigurationManager _netConfigManager = default!;
-    [Dependency] private readonly SharedTransformSystem _transform = default!;
-    [Dependency] private readonly InputSystem _input = default!;
-    [Dependency] private readonly IServerNetManager _netMan = default!;
-    [Dependency] private readonly IParallelManagerInternal _parallelMgr = default!;
-    [Dependency] private readonly PvsOverrideSystem _pvsOverride = default!;
-    [Dependency] private readonly IServerReplayRecordingManager _replay = default!;
+    [Dependency] private IConfigurationManager _configManager = default!;
+    [Dependency] private IServerEntityNetworkManager _netEntMan = default!;
+    [Dependency] private IPlayerManager _playerManager = default!;
+    [Dependency] private IParallelManager _parallelManager = default!;
+    [Dependency] private IServerGameStateManager _serverGameStateManager = default!;
+    [Dependency] private IServerNetConfigurationManager _netConfigManager = default!;
+    [Dependency] private SharedTransformSystem _transform = default!;
+    [Dependency] private InputSystem _input = default!;
+    [Dependency] private IServerNetManager _netMan = default!;
+    [Dependency] private IParallelManagerInternal _parallelMgr = default!;
+    [Dependency] private PvsOverrideSystem _pvsOverride = default!;
+    [Dependency] private IServerReplayRecordingManager _replay = default!;
+    [Dependency] private SharedMapSystem _maps = default!;
 
     // TODO make this a cvar. Make it in terms of seconds and tie it to tick rate?
     // Main issue is that I CBF figuring out the logic for handling it changing mid-game.
-    public const int DirtyBufferSize = 60;
+    public const int DirtyBufferSize = 20;
+
+    private static readonly TimeSpan FullStateRequestCooldown = TimeSpan.FromSeconds(1);
     // Note: If a client has ping higher than TickBuffer / TickRate, then the server will treat every entity as if it
     // had entered PVS for the first time. Note that due to the PVS budget, this buffer is easily overwhelmed.
 
@@ -81,15 +74,14 @@ internal sealed partial class PvsSystem : EntitySystem
     /// Per-tick ack data to avoid re-allocating.
     /// </summary>
     private readonly List<PvsSession> _toAck = new();
-    private readonly ConcurrentQueue<ICommonSession> _pendingAckQueue = new(); // Forge-Change
-    private readonly HashSet<ICommonSession> _pendingAckBatch = new(); // Forge-Change
-    private int _pendingAckCount; // Forge-Change
-    private int _maxEntityStates;
+    internal readonly HashSet<ICommonSession> PendingAcks = new();
 
     private PvsAckJob _ackJob;
     private PvsChunkJob _chunkJob;
     private PvsLeaveJob _leaveJob;
     private PvsDeletionsJob _deletionJob;
+    private PvsSendJob _sendJob;
+    private GameTick _sendTick;
 
     private EntityQuery<EyeComponent> _eyeQuery;
     private EntityQuery<MetaDataComponent> _metaQuery;
@@ -97,6 +89,8 @@ internal sealed partial class PvsSystem : EntitySystem
 
     private uint _oldestAck;
     private GameTick _lastOldestAck = GameTick.Zero;
+
+    private int _maxEntityStates; // Forge-Change
 
     /// <summary>
     /// List of recently deleted entities.
@@ -108,8 +102,7 @@ internal sealed partial class PvsSystem : EntitySystem
     /// </summary>
     private readonly List<GameTick> _deletedTick = new();
 
-    private readonly ConcurrentQueue<EntityUid> _toDeleteQueue = new(); // Forge-Change
-    private readonly HashSet<EntityUid> _toDeleteBatch = new(); // Forge-Change
+    private readonly HashSet<EntityUid> _toDelete = new();
 
     /// <summary>
     /// The sessions that are currently being processed. Note that this is in general used by parallel & async tasks.
@@ -118,12 +111,6 @@ internal sealed partial class PvsSystem : EntitySystem
     private PvsSession[] _sessions = default!;
 
     private bool _async;
-    private PvsParallelMode _parallelMode;
-    private int _serializeMinParallelSessions;
-    private int _sendMinParallelSessions;
-    private int _parallelTargetBatchPerWorker;
-    private int _maxSerializeDegree;
-    private int _maxSendDegree;
 
     private DefaultObjectPool<PvsThreadResources> _threadResourcesPool = default!;
     private EntityEventBus.DirectedEventHandler?[]? _getStateHandlers;
@@ -135,30 +122,6 @@ internal sealed partial class PvsSystem : EntitySystem
             Buckets = Histogram.ExponentialBuckets(0.000_001, 1.5, 25)
         });
 
-    private static readonly Gauge PvsSessionsGauge = Metrics.CreateGauge(
-        "robust_pvs_sessions",
-        "Number of PVS sessions currently tracked.");
-
-    private static readonly Gauge PvsChunksGauge = Metrics.CreateGauge(
-        "robust_pvs_chunks",
-        "Number of PVS chunks currently cached.");
-
-    private static readonly Gauge PvsPendingAcksGauge = Metrics.CreateGauge(
-        "robust_pvs_pending_acks",
-        "Number of sessions pending PVS ack processing.");
-
-    private static readonly Gauge PvsMetadataCurrentSizeGauge = Metrics.CreateGauge(
-        "robust_pvs_metadata_current_size",
-        "Current allocated size of PVS metadata memory region.");
-
-    private static readonly Counter PvsFullEnumerationCounter = Metrics.CreateCounter(
-        "robust_pvs_full_enumeration_total",
-        "How often PVS all-entity enumeration path is used, grouped by reason.",
-        new CounterConfiguration
-        {
-            LabelNames = new[] {"reason"}
-        });
-
     public override void Initialize()
     {
         base.Initialize();
@@ -167,6 +130,7 @@ internal sealed partial class PvsSystem : EntitySystem
             throw new Exception($"Pvs struct sizes must match");
 
         _deletionJob = new PvsDeletionsJob(this);
+        _sendJob = new PvsSendJob(this);
         _leaveJob = new PvsLeaveJob(this);
         _chunkJob = new PvsChunkJob(this);
         _ackJob = new PvsAckJob(this);
@@ -178,7 +142,8 @@ internal sealed partial class PvsSystem : EntitySystem
         SubscribeLocalEvent<MapRemovedEvent>(OnMapChanged);
         SubscribeLocalEvent<GridRemovalEvent>(OnGridRemoved);
         SubscribeLocalEvent<TransformComponent, TransformStartupEvent>(OnTransformStartup);
-
+        SubscribeLocalEvent<ChunkEntityAddedEvent>(OnChunkEntityAdded);
+        SubscribeLocalEvent<ChunkEntityRemovedEvent>(OnChunkEntityRemoved);
         _playerManager.PlayerStatusChanged += OnPlayerStatusChanged;
         _transform.OnBeforeMoveEvent += OnEntityMove;
         EntityManager.EntityAdded += OnEntityAdded;
@@ -191,14 +156,8 @@ internal sealed partial class PvsSystem : EntitySystem
         Subs.CVar(_configManager, CVars.NetPvsPriorityRange, OnPriorityRangeChanged, true);
         Subs.CVar(_configManager, CVars.NetForceAckThreshold, OnForceAckChanged, true);
         Subs.CVar(_configManager, CVars.NetPvsAsync, OnAsyncChanged, true);
+        Subs.CVar(_configManager, CVars.NetPvsMaxEntityStates, v => _maxEntityStates = Math.Max(0, v), true); // Forge-Change
         Subs.CVar(_configManager, CVars.NetPvsCompressLevel, ResetParallelism, true);
-        Subs.CVar(_configManager, CVars.NetPvsMaxEntityStates, v => _maxEntityStates = Math.Max(0, v), true);
-        Subs.CVar(_configManager, CVars.NetPvsParallelMode, OnParallelModeChanged, true);
-        Subs.CVar(_configManager, CVars.NetPvsParallelSerializeMinSessions, v => _serializeMinParallelSessions = Math.Max(1, v), true);
-        Subs.CVar(_configManager, CVars.NetPvsParallelSendMinSessions, v => _sendMinParallelSessions = Math.Max(1, v), true);
-        Subs.CVar(_configManager, CVars.NetPvsParallelTargetBatchPerWorker, v => _parallelTargetBatchPerWorker = Math.Max(1, v), true);
-        Subs.CVar(_configManager, CVars.NetPvsParallelSerializeMaxDegree, v => _maxSerializeDegree = Math.Max(0, v), true);
-        Subs.CVar(_configManager, CVars.NetPvsParallelSendMaxDegree, v => _maxSendDegree = Math.Max(0, v), true);
 
         _serverGameStateManager.ClientAck += OnClientAck;
         _serverGameStateManager.ClientRequestFull += OnClientRequestFull;
@@ -237,14 +196,9 @@ internal sealed partial class PvsSystem : EntitySystem
     /// <summary>
     /// Send this tick's game state data to players.
     /// </summary>
-    internal void SendGameStates(IReadOnlyList<ICommonSession> players)
+    internal void SendGameStates(ICommonSession[] players)
     {
         _getStateHandlers ??= EntityManager.EventBusInternal.GetNetCompEventHandlers<ComponentGetState>();
-
-        PvsSessionsGauge.Set(PlayerData.Count);
-        PvsChunksGauge.Set(_chunks.Count);
-        PvsMetadataCurrentSizeGauge.Set(_metadataMemory.CurrentSize);
-        PvsPendingAcksGauge.Set(Math.Max(0, Volatile.Read(ref _pendingAckCount))); // Forge-Change
 
         // Wait for pending jobs and process disconnected players
         ProcessDisconnections();
@@ -255,54 +209,24 @@ internal sealed partial class PvsSystem : EntitySystem
         // Get visible chunks, and update any dirty chunks.
         BeforeSerializeStates();
 
-        // Construct & serialize the game state for each player (and for the replay).
+        // Construct & serialize the game state for each player (and update the replay).
         SerializeStates();
-        // Forge-Change-start
-        _toDeleteBatch.Clear();
-        while (_toDeleteQueue.TryDequeue(out var uid))
-        {
-            _toDeleteBatch.Add(uid);
-        }
 
-        foreach (var toDelete in _toDeleteBatch)
+        foreach (var uid in _toDelete)
         {
-            QueueDel(toDelete);
+            QueueDel(uid);
         }
-        _toDeleteBatch.Clear();
-        // Forge-Change-end
+        _toDelete.Clear();
 
         // Compress & send the states.
         SendStates();
 
-        // Cull deletion history
+        // Cull deletion history.
         AfterSerializeStates();
 
         ProcessLeavePvs();
     }
-    // Forge-Change-start
-    private void EnqueuePendingAck(ICommonSession session)
-    {
-        _pendingAckQueue.Enqueue(session);
-        Interlocked.Increment(ref _pendingAckCount);
-    }
 
-    private void QueueDeletionCandidate(EntityUid uid)
-    {
-        _toDeleteQueue.Enqueue(uid);
-    }
-
-    private bool TryDequeuePendingAck(out ICommonSession session)
-    {
-        if (_pendingAckQueue.TryDequeue(out session!))
-        {
-            Interlocked.Decrement(ref _pendingAckCount);
-            return true;
-        }
-
-        session = default!;
-        return false;
-    }
-    // Forge-Change-end
     private void ResetParallelism(int _) => ResetParallelism();
     private void ResetParallelism()
     {
@@ -316,72 +240,18 @@ internal sealed partial class PvsSystem : EntitySystem
         _async = value;
     }
 
-    private void OnParallelModeChanged(int value)
-    {
-        _parallelMode = value switch
-        {
-            1 => PvsParallelMode.Sequential,
-            2 => PvsParallelMode.Hybrid,
-            3 => PvsParallelMode.Parallel,
-            _ => PvsParallelMode.Auto
-        };
-    }
-
-    private int GetSerializeParallelism(int sessionCount)
-    {
-        // +1 accounts for replay update work item.
-        return GetParallelism(sessionCount + 1, _serializeMinParallelSessions, _maxSerializeDegree);
-    }
-
-    private int GetSendParallelism(int sessionCount)
-    {
-        return GetParallelism(sessionCount, _sendMinParallelSessions, _maxSendDegree);
-    }
-
-    private int GetParallelism(int workItems, int minParallelItems, int configuredMaxDegree)
-    {
-        if (workItems <= 1)
-            return 1;
-
-        var available = Math.Max(1, _parallelMgr.ParallelProcessCount);
-        var maxDegree = configuredMaxDegree > 0
-            ? Math.Min(configuredMaxDegree, available)
-            : available;
-
-        return _parallelMode switch
-        {
-            PvsParallelMode.Sequential => 1,
-            PvsParallelMode.Parallel => maxDegree,
-            PvsParallelMode.Hybrid => workItems >= minParallelItems ? maxDegree : 1,
-            _ => GetAutoParallelism(workItems, minParallelItems, maxDegree)
-        };
-    }
-
-    private int GetAutoParallelism(int workItems, int minParallelItems, int maxDegree)
-    {
-        if (workItems < minParallelItems)
-            return 1;
-
-        var targetBatch = Math.Max(1, _parallelTargetBatchPerWorker);
-        var byWork = Math.Max(1, (workItems + targetBatch - 1) / targetBatch);
-        return Math.Clamp(byWork, 1, maxDegree);
-    }
-
-    private void WaitTask(WaitHandle? task, string histogramLabel)
-    {
-        if (task == null)
-            return;
-
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        task.WaitOne();
-        Histogram.WithLabels(histogramLabel).Observe(sw.Elapsed.TotalSeconds);
-    }
-
-    // TODO PVS rate limit this?
     private void OnClientRequestFull(ICommonSession session, GameTick tick, NetEntity? missingEntity)
     {
         if (!PlayerData.TryGetValue(session, out var pvsSession))
             return;
+
+        // A full state rebuild is expensive and the request is sent reliably.
+        // Coalesce requests while one is pending and rate limit subsequent ones.
+        var realTime = _gameTiming.RealTime;
+        if (pvsSession.RequestedFull || pvsSession.FullStateRequestCooldownEnd > realTime)
+            return;
+
+        pvsSession.FullStateRequestCooldownEnd = realTime + FullStateRequestCooldown;
 
         var lastAcked = pvsSession.LastReceivedAck;
 
@@ -390,8 +260,15 @@ internal sealed partial class PvsSystem : EntitySystem
 
         if (missingEntity != null)
         {
-            var (entity, meta) = GetEntityData(missingEntity.Value);
-            sb.Append($" Apparently they received an entity without metadata: {ToPrettyString(entity)}.");
+            if (TryGetEntityData(missingEntity.Value, out var uid, out _))
+            {
+                sb.Append($" Apparently they received an entity without metadata: {ToPrettyString(uid)}.");
+            }
+            else
+            {
+                sb.Append($" Apparently they received an entity without metadata (No entity found).");
+            }
+
             //sb.Append($" Entity last seen: {meta.PvsData[sessionData.Index].EntityLastAcked}");
         }
 
@@ -401,8 +278,8 @@ internal sealed partial class PvsSystem : EntitySystem
 
     private void ForceFullState(PvsSession session)
     {
-        WaitTask(_leaveTask, "Wait Leave Task");
-        _leaveTask = null;
+        WaitSendTask();
+        WaitLeaveTask();
         session.LastReceivedAck = _gameTiming.CurTick;
         session.RequestedFull = true;
         ClearSendHistory(session);
@@ -435,7 +312,7 @@ internal sealed partial class PvsSystem : EntitySystem
     {
         using var _ = Histogram.WithLabels("Cull History").NewTimer();
         CullDeletionHistoryUntil(oldestAck);
-        _mapManager.CullDeletionHistory(oldestAck);
+        _maps.CullDeletionHistory(oldestAck);
     }
 
     private void GetEntityStates(PvsSession session)
@@ -581,8 +458,9 @@ internal sealed partial class PvsSystem : EntitySystem
 
     internal void ProcessDisconnections()
     {
-        _leaveTask?.WaitOne();
-        _leaveTask = null;
+        WaitSendTask();
+        WaitLeaveTask();
+
         // Forge-Change-start
         foreach (var session in _disconnected)
         {
@@ -594,14 +472,35 @@ internal sealed partial class PvsSystem : EntitySystem
                 FreeSessionDataMemory(pvsSession);
             }
         }
-        // Forge-Change-end
+
         _disconnected.Clear();
+        // Forge-Change-end
     }
 
-    internal void CacheSessionData(IReadOnlyList<ICommonSession> players)
+    private WaitHandle? _sendTask;
+
+    private void WaitSendTask()
     {
-        Array.Resize(ref _sessions, players.Count);
-        for (var i = 0; i < players.Count; i++)
+        _sendTask?.WaitOne();
+        _sendTask = null;
+    }
+
+    private void WaitLeaveTask()
+    {
+        _leaveTask?.WaitOne();
+        _leaveTask = null;
+    }
+
+    private void WaitDeletionTask()
+    {
+        _deletionTask?.WaitOne();
+        _deletionTask = null;
+    }
+
+    internal void CacheSessionData(ICommonSession[] players)
+    {
+        Array.Resize(ref _sessions, players.Length);
+        for (var i = 0; i < players.Length; i++)
         {
             _sessions[i] = GetOrNewPvsSession(players[i]);
         }
@@ -620,11 +519,13 @@ internal sealed partial class PvsSystem : EntitySystem
             return;
         }
 
+        // Forge-Change-start: don't let a client that never acks keep deletion history alive forever.
         var cullTick = new GameTick(Math.Max(_oldestAck, _gameTiming.CurTick.Value > (uint)ForceAckThreshold ? _gameTiming.CurTick.Value - (uint)ForceAckThreshold : 0));
         if (cullTick == _lastOldestAck)
             return;
 
         _lastOldestAck = cullTick;
+        // Forge-Change-end
         CullDeletionHistory(_lastOldestAck);
     }
 }

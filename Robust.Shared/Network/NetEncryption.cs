@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Threading;
@@ -9,9 +9,11 @@ namespace Robust.Shared.Network;
 
 internal sealed class NetEncryption
 {
+    public const int EncryptionOverhead = sizeof(ulong) + CryptoAeadXChaCha20Poly1305Ietf.AddBytes;
+
     private const int ReplayWindowSize = 1024; // Forge-Change - управляется CVar net.encryption_dos_protection
 
-    // Use a counter for nonces. The counter is 64-bit, I will be impressed if you ever manage to run it out.
+    // Use a counter for nonces. The counter is 64-bit, I will be impressed if you ever run it out.
     // 64-bit counter (incl over the wire) is fine, don't need the whole 192-bit.
     // Server starts at 0, client starts at 1, increment by two.
     // This means server and client never use eachother's nonces (one side odd, one side even).
@@ -40,7 +42,7 @@ internal sealed class NetEncryption
         var nonce = Interlocked.Add(ref _nonce, 2);
 
         var lengthBytes = message.LengthBytes;
-        var encryptedSize = CryptoAeadXChaCha20Poly1305Ietf.AddBytes + lengthBytes + sizeof(ulong);
+        var encryptedSize = lengthBytes + EncryptionOverhead;
 
         var data = message.Data.AsSpan(0, lengthBytes);
 
@@ -102,6 +104,7 @@ internal sealed class NetEncryption
     {
         return TryDecrypt(message, _dosProtectionEnabled, out _); // Forge-Change
     }
+
     // Forge-Change-start
     /// <summary>
     ///     Attempts to decrypt an incoming network message, falliably.
@@ -109,12 +112,12 @@ internal sealed class NetEncryption
     /// <param name="message">The message to decrypt in-place. This will be mutated with the decrypted results.</param>
     /// <param name="failure">The reason why decryption failed.</param>
     /// <returns>Whether the operation was successful. If this fails, you likely want to drop the connection.</returns>
-    public unsafe bool TryDecrypt(NetIncomingMessage message, out NetDecryptionFailure failure) // Forge-Change-function
+    public unsafe bool TryDecrypt(NetIncomingMessage message, out NetDecryptionFailure failure)
     {
-        return TryDecrypt(message, _dosProtectionEnabled, out failure); // Forge-Change
+        return TryDecrypt(message, _dosProtectionEnabled, out failure);
     }
 
-    public unsafe bool TryDecrypt(NetIncomingMessage message, bool dosProtectionEnabled, out NetDecryptionFailure failure) // Forge-Change-function
+    public unsafe bool TryDecrypt(NetIncomingMessage message, bool dosProtectionEnabled, out NetDecryptionFailure failure)
     {
         if (message.LengthBytes < sizeof(ulong) + CryptoAeadXChaCha20Poly1305Ietf.AddBytes)
         {
@@ -126,7 +129,7 @@ internal sealed class NetEncryption
 
         if (dosProtectionEnabled && !ValidateAndTrackIncomingNonce(nonce, out failure))
             return false;
-    // Forge-Change-end
+        // Forge-Change-end
         var cipherText = message.Data.AsSpan(sizeof(ulong), message.LengthBytes - sizeof(ulong));
 
         var buffer = ArrayPool<byte>.Shared.Rent(cipherText.Length);
@@ -163,9 +166,12 @@ internal sealed class NetEncryption
             return true;
         }
         finally
-        { ArrayPool<byte>.Shared.Return(buffer); }
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
-// Forge-Change-start
+
+    // Forge-Change-start
     private bool ValidateAndTrackIncomingNonce(ulong nonce, out NetDecryptionFailure failure)
     {
         if ((nonce & 1ul) != _expectedRemoteParity)

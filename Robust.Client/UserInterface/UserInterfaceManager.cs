@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using Robust.Client.GameStates;
 using Robust.Client.Graphics;
 using Robust.Client.Input;
 using Robust.Client.ResourceManagement;
@@ -34,24 +35,25 @@ namespace Robust.Client.UserInterface
         /// </summary>
         public static readonly Type XamlHotReloadWarmupType = typeof(DropDownDebugConsole);
 
-        [Dependency] private readonly IDependencyCollection _rootDependencies = default!;
-        [Dependency] private readonly IInputManager _inputManager = default!;
-        [Dependency] private readonly IFontManager _fontManager = default!;
-        [Dependency] private readonly IClydeInternal _clyde = default!;
-        [Dependency] private readonly IResourceCache _resourceCache = default!;
-        [Dependency] private readonly IEyeManager _eyeManager = default!;
-        [Dependency] private readonly IStateManager _stateManager = default!;
-        [Dependency] private readonly IPrototypeManager _protoManager = default!;
-        [Dependency] private readonly IUserInterfaceManagerInternal _userInterfaceManager = default!;
-        [Dependency] private readonly IDynamicTypeFactoryInternal _typeFactory = default!;
-        [Dependency] private readonly IUserInterfaceManager _uiManager = default!;
-        [Dependency] private readonly IConfigurationManager _configurationManager = default!;
-        [Dependency] private readonly ProfManager _prof = default!;
-        [Dependency] private readonly IReflectionManager _reflectionManager = default!;
-        [Dependency] private readonly IEntitySystemManager _systemManager = default!;
-        [Dependency] private readonly ILogManager _logManager = default!;
-        [Dependency] private readonly IRuntimeLog _runtime = default!;
-        [Dependency] private readonly IClipboardManager _clipboard = null!;
+        [Dependency] private IClientGameStateManager _gameState = default!;
+        [Dependency] private IDependencyCollection _rootDependencies = default!;
+        [Dependency] private IInputManager _inputManager = default!;
+        [Dependency] private IFontManager _fontManager = default!;
+        [Dependency] private IClydeInternal _clyde = default!;
+        [Dependency] private IResourceCache _resourceCache = default!;
+        [Dependency] private IEyeManager _eyeManager = default!;
+        [Dependency] private IStateManager _stateManager = default!;
+        [Dependency] private IPrototypeManager _protoManager = default!;
+        [Dependency] private IUserInterfaceManagerInternal _userInterfaceManager = default!;
+        [Dependency] private IDynamicTypeFactoryInternal _typeFactory = default!;
+        [Dependency] private IUserInterfaceManager _uiManager = default!;
+        [Dependency] private IConfigurationManager _configurationManager = default!;
+        [Dependency] private ProfManager _prof = default!;
+        [Dependency] private IReflectionManager _reflectionManager = default!;
+        [Dependency] private IEntitySystemManager _systemManager = default!;
+        [Dependency] private ILogManager _logManager = default!;
+        [Dependency] private IRuntimeLog _runtime = default!;
+        [Dependency] private IClipboardManager _clipboard = null!;
 
         private IAudioSource? _clickSource;
         private IAudioSource? _hoverSource;
@@ -108,6 +110,9 @@ namespace Robust.Client.UserInterface
 
         public void Initialize()
         {
+            if (_gameState is ClientGameStateManager gameState)
+                gameState.OnStateError += OnStateError;
+
             _dependencies = new DependencyCollection(_rootDependencies);
             _configurationManager.OnValueChanged(CVars.DisplayUIScale, _uiScaleChanged, true);
 #if DEBUG
@@ -144,6 +149,11 @@ namespace Robust.Client.UserInterface
             _initThemes();
 
             _stylesheet = new DefaultStylesheet(_resourceCache, this).Stylesheet;
+        }
+
+        private void OnStateError()
+        {
+            DebugConsole.ShowWithoutGrab();
         }
 
         private void _uiObeyUpdateLimitsChanged(bool newValue, in CVarChangeInfo info)
@@ -491,6 +501,21 @@ namespace Robust.Client.UserInterface
         ~UserInterfaceManager()
         {
             ClearWindows();
+        }
+
+        public UIRoot GetRootForMouse()
+        {
+            var pos = _inputManager.MouseScreenPosition;
+
+            foreach (var root in _roots)
+            {
+                if (root.Window.Id == pos.Window)
+                {
+                    return root;
+                }
+            }
+
+            return RootControl;
         }
     }
 }

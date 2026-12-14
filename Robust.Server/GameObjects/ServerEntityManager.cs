@@ -27,7 +27,7 @@ namespace Robust.Server.GameObjects
     /// Manager for entities -- controls things like template loading and instantiation
     /// </summary>
     [UsedImplicitly] // DI Container
-    public sealed class ServerEntityManager : EntityManager, IServerEntityManager
+    public sealed partial class ServerEntityManager : EntityManager, IServerEntityManager
     {
         private static readonly Gauge EntitiesCount = Metrics.CreateGauge(
             "robust_entities_count",
@@ -37,17 +37,19 @@ namespace Robust.Server.GameObjects
             "robust_entity_msg_queue_size",
             "Number of queued MsgEntity messages on the server.");
 
-        [Dependency] private readonly IReplayRecordingManager _replay = default!;
-        [Dependency] private readonly IServerNetManager _networkManager = default!;
-        [Dependency] private readonly IGameTiming _gameTiming = default!;
-        [Dependency] private readonly IPlayerManager _playerManager = default!;
-        [Dependency] private readonly IConfigurationManager _configurationManager = default!;
+        [Dependency] private IReplayRecordingManager _replay = default!;
+        [Dependency] private IServerNetManager _networkManager = default!;
+        [Dependency] private IGameTiming _gameTiming = default!;
+        [Dependency] private IPlayerManager _playerManager = default!;
+        [Dependency] private IConfigurationManager _configurationManager = default!;
 #if EXCEPTION_TOLERANCE
-        [Dependency] private readonly IRuntimeLog _runtimeLog = default!;
+        [Dependency] private IRuntimeLog _runtimeLog = default!;
 #endif
 
         private ISawmill _netEntSawmill = default!;
         private PvsSystem _pvs = default!;
+        private Histogram? _tickUpdateHistogram;
+        private Histogram.Child? _entityNetHistogram;
 
         public override void Initialize()
         {
@@ -143,7 +145,11 @@ namespace Robust.Server.GameObjects
         /// <inheritdoc />
         public event EventHandler<object>? ReceivedSystemMessage;
 
-        private readonly PriorityQueue<MsgEntity> _queue = new(new MessageSequenceComparer());
+        private readonly PriorityQueue<(ulong arrival, MsgEntity msg)> _queue = new(new MessageSequenceComparer());
+
+        // PriorityQueue isn't stable, and non-predicted messages all have Sequence 0.
+        // Without this, same-tick messages from a client could be dispatched in a different order than they were sent.
+        private ulong _incomingMsgSequence;
 
         private readonly Dictionary<ICommonSession, uint> _lastProcessedSequencesCmd =
             new();
@@ -169,13 +175,15 @@ namespace Robust.Server.GameObjects
         /// <inheritdoc />
         public override void TickUpdate(float frameTime, bool noPredictions, Histogram? histogram)
         {
-            using (histogram?.WithLabels("EntityNet").NewTimer())
+            UpdateTickHistogram(histogram);
+
+            using (_entityNetHistogram?.NewTimer())
             {
                 var budget = _entityMsgTickBudget;
                 var processed = 0;
-                while (_queue.Count != 0 && _queue.Peek().SourceTick <= _gameTiming.CurTick)
+                while (_queue.Count != 0 && _queue.Peek().msg.SourceTick <= _gameTiming.CurTick)
                 {
-                    DispatchEntityNetworkMessage(_queue.Take());
+                    DispatchEntityNetworkMessage(_queue.Take().msg);
 
                     if (budget > 0 && ++processed >= budget)
                         break;
@@ -186,6 +194,15 @@ namespace Robust.Server.GameObjects
 
             EntitiesCount.Set(Entities.Count);
             EntityMsgQueueSize.Set(_queue.Count);
+        }
+
+        private void UpdateTickHistogram(Histogram? histogram)
+        {
+            if (ReferenceEquals(_tickUpdateHistogram, histogram))
+                return;
+
+            _tickUpdateHistogram = histogram;
+            _entityNetHistogram = histogram?.WithLabels("EntityNet");
         }
 
         public uint GetLastMessageSequence(ICommonSession? session)
@@ -256,7 +273,7 @@ namespace Robust.Server.GameObjects
                 {
                     _netEntSawmill.Warning(
                         "Got late MsgEntity! Diff: {0}, msgT: {2}, cT: {3}, player: {1}, msg: {4}",
-                        (int) msgT.Value - (int) cT.Value,
+                        (int)msgT.Value - (int)cT.Value,
                         message.MsgChannel.UserName,
                         msgT,
                         cT,
@@ -264,7 +281,8 @@ namespace Robust.Server.GameObjects
                 }
             }
 
-            _queue.Add(message);
+            // Tag each message with an increasing arrival number, so ties keep the order they came in
+            _queue.Add((++_incomingMsgSequence, message));
         }
 
         private void DispatchEntityNetworkMessage(MsgEntity message)
@@ -323,20 +341,18 @@ namespace Robust.Server.GameObjects
             }
         }
 
-        internal sealed class MessageSequenceComparer : IComparer<MsgEntity>
+        internal sealed class MessageSequenceComparer : IComparer<(ulong arrival, MsgEntity msg)>
         {
-            public int Compare(MsgEntity? x, MsgEntity? y)
+            public int Compare((ulong arrival, MsgEntity msg) x, (ulong arrival, MsgEntity msg) y)
             {
-                DebugTools.AssertNotNull(x);
-                DebugTools.AssertNotNull(y);
+                // Earliest first: by tick, then by sequence, then by arrival.
+                var cmp = y.msg.SourceTick.CompareTo(x.msg.SourceTick);
+                if (cmp == 0)
+                    cmp = y.msg.Sequence.CompareTo(x.msg.Sequence);
+                if (cmp == 0)
+                    cmp = y.arrival.CompareTo(x.arrival);
 
-                var cmp = y!.SourceTick.CompareTo(x!.SourceTick);
-                if (cmp != 0)
-                {
-                    return cmp;
-                }
-
-                return y.Sequence.CompareTo(x.Sequence);
+                return cmp;
             }
         }
 

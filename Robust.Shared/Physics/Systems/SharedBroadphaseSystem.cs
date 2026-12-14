@@ -15,16 +15,15 @@ using Robust.Shared.Utility;
 
 namespace Robust.Shared.Physics.Systems
 {
-    public abstract class SharedBroadphaseSystem : EntitySystem
+    public abstract partial class SharedBroadphaseSystem : EntitySystem
     {
-        [Dependency] private readonly IConfigurationManager _cfg = default!;
-        [Dependency] private readonly IMapManagerInternal _mapManager = default!;
-        [Dependency] private readonly IParallelManager _parallel = default!;
-        [Dependency] private readonly EntityLookupSystem _lookup = default!;
-        [Dependency] private readonly SharedGridTraversalSystem _traversal = default!;
-        [Dependency] private readonly SharedMapSystem _map = default!;
-        [Dependency] private readonly SharedPhysicsSystem _physicsSystem = default!;
-        [Dependency] private readonly SharedTransformSystem _transform = default!;
+        [Dependency] private IConfigurationManager _cfg = default!;
+        [Dependency] private IParallelManager _parallel = default!;
+        [Dependency] private EntityLookupSystem _lookup = default!;
+        [Dependency] private SharedGridTraversalSystem _traversal = default!;
+        [Dependency] private SharedMapSystem _map = default!;
+        [Dependency] private SharedPhysicsSystem _physicsSystem = default!;
+        [Dependency] private SharedTransformSystem _transform = default!;
 
         private EntityQuery<BroadphaseComponent> _broadphaseQuery;
         private EntityQuery<FixturesComponent> _fixturesQuery;
@@ -33,6 +32,7 @@ namespace Robust.Shared.Physics.Systems
         private EntityQuery<TransformComponent> _xformQuery;
 
         private readonly HashSet<FixtureProxy> _gridMoveBuffer = new();
+        private readonly HashSet<EntityUid> _gridSundriesMoveBuffer = new();
 
         private float _frameTime;
 
@@ -51,8 +51,8 @@ namespace Robust.Shared.Physics.Systems
          * Hence we need to check which broadphases it does intersect and checkar for colliding bodies.
          */
 
-        private BroadphaseContactJob _contactJob;
         private GridCollisionJob _gridCollisionJob; // Forge-Change
+        private BroadphaseContactJob _contactJob = default!;
 
         public override void Initialize()
         {
@@ -60,9 +60,9 @@ namespace Robust.Shared.Physics.Systems
 
             _contactJob = new()
             {
-                MapManager = _mapManager,
                 System = this,
                 TransformSys = EntityManager.System<SharedTransformSystem>(),
+                MapSys = _map,
                 // TODO: EntityManager one isn't ready yet?
                 XformQuery = GetEntityQuery<TransformComponent>(),
             };
@@ -122,6 +122,7 @@ namespace Robust.Shared.Physics.Systems
             // we move over is getting checked for collisions, and putting it on the movebuffer is the easiest way to do so.
             var moveBuffer = _physicsSystem.MoveBuffer;
             _gridMoveBuffer.Clear();
+            _gridSundriesMoveBuffer.Clear();
 
             foreach (var gridUid in movedGrids)
             {
@@ -138,6 +139,10 @@ namespace Robust.Shared.Physics.Systems
 
                 QueryMapBroadphase(mapBroadphase.DynamicTree, ref state, enlargedAABB);
                 QueryMapBroadphase(mapBroadphase.StaticTree, ref state, enlargedAABB);
+
+                var sundriesState = _gridSundriesMoveBuffer;
+                QueryMapSundries(mapBroadphase.SundriesTree, ref sundriesState, enlargedAABB);
+                QueryMapSundries(mapBroadphase.StaticSundriesTree, ref sundriesState, enlargedAABB);
             }
 
             foreach (var proxy in _gridMoveBuffer)
@@ -145,6 +150,11 @@ namespace Robust.Shared.Physics.Systems
                 moveBuffer.Add(proxy);
                 // If something is in our AABB then try grid traversal for it
                 _traversal.CheckTraverse((proxy.Entity, _xformQuery.GetComponent(proxy.Entity)));
+            }
+
+            foreach (var uid in _gridSundriesMoveBuffer)
+            {
+                _traversal.CheckTraverse((uid, _xformQuery.GetComponent(uid)));
             }
         }
 
@@ -223,6 +233,15 @@ namespace Robust.Shared.Physics.Systems
             return cached;
         }
         // Forge-Change-end
+
+        private void QueryMapSundries(DynamicTree<EntityUid> sundriesTree, ref HashSet<EntityUid> state, Box2 enlargedAABB)
+        {
+            sundriesTree.QueryAabb(ref state, static (ref HashSet<EntityUid> moveBuffer, in EntityUid value) =>
+            {
+                moveBuffer.Add(value);
+                return true;
+            }, enlargedAABB, true);
+        }
 
         /// <summary>
         /// Go through every single created, moved, or touched proxy on the map and try to find any new contacts that should be created.
@@ -320,6 +339,7 @@ namespace Robust.Shared.Physics.Systems
 
             // Drain collected pairs serially. AddPair touches LinkedList<Contact>, fixture
             // contact dictionaries, and may wake bodies — none of which are thread-safe.
+            // AddPair itself ignores duplicate pairs (the same fixture pair may be found from several chunks).
             foreach (var pair in _gridCollisionJob.Pairs)
             {
                 _physicsSystem.AddPair(
@@ -339,29 +359,30 @@ namespace Robust.Shared.Physics.Systems
         /// calling <see cref="SharedPhysicsSystem.AddPair"/> directly it appends candidate pairs
         /// into <paramref name="output"/> under a lock.
         /// </summary>
-        internal void ProcessGridCollisionFor(EntityUid gridUid, List<GridContactPair> output)
+        internal void ProcessGridCollisionFor(EntityUid gridAUid, List<GridContactPair> output)
         {
-            var grid = _gridQuery.GetComponent(gridUid);
-            var xform = _xformQuery.GetComponent(gridUid);
+            var gridAMapComp = _gridQuery.GetComponent(gridAUid);
+            var xform = _xformQuery.GetComponent(gridAUid);
 
             if (xform.MapID == MapId.Nullspace)
                 return;
 
-            var (worldPos, worldRot, worldMatrix, invWorldMatrix) = _transform.GetWorldPositionRotationMatrixWithInv(xform);
+            var (worldPos, worldRot, gridAToWorld, worldToGridA) = _transform.GetWorldPositionRotationMatrixWithInv(xform);
 
-            var aabb = new Box2Rotated(grid.LocalAABB, worldRot).CalcBoundingBox().Translated(worldPos);
+            var aabb = new Box2Rotated(gridAMapComp.LocalAABB, worldRot).CalcBoundingBox().Translated(worldPos);
 
             // TODO: Need to handle grids colliding with non-grid entities with the same layer
             // (nothing in SS14 does this yet).
-            var fixture = _fixturesQuery.Comp(gridUid);
-            var physics = _physicsQuery.Comp(gridUid);
+            var fixture = _fixturesQuery.Comp(gridAUid);
+            var physics = _physicsQuery.Comp(gridAUid);
 
-            var transform = _physicsSystem.GetPhysicsTransform(gridUid);
+            // This is just a rigid transform, exactly the same as gridAToWorld //TODO: Really shouldn't need this!
+            var gridAToWorldRigid = _physicsSystem.GetPhysicsTransform(gridAUid);
             var state = (
-                new Entity<FixturesComponent, MapGridComponent, PhysicsComponent, TransformComponent>(gridUid, fixture, grid, physics, xform),
-                transform,
-                worldMatrix,
-                invWorldMatrix,
+                new Entity<FixturesComponent, MapGridComponent, PhysicsComponent, TransformComponent>(gridAUid, fixture, gridAMapComp, physics, xform),
+                gridAToWorldRigid,
+                gridAToWorld,
+                worldToGridA,
                 _map,
                 _physicsSystem,
                 _transform,
@@ -370,12 +391,12 @@ namespace Robust.Shared.Physics.Systems
                 _xformQuery,
                 output);
 
-            _mapManager.FindGridsIntersecting(xform.MapID, aabb, ref state,
-                static (EntityUid uid, MapGridComponent component,
-                    ref (Entity<FixturesComponent, MapGridComponent, PhysicsComponent, TransformComponent> grid,
-                        Transform transform,
-                        Matrix3x2 worldMatrix,
-                        Matrix3x2 invWorldMatrix,
+            _map.FindGridsIntersecting(xform.MapID, aabb, ref state,
+                static (EntityUid gridBUid, MapGridComponent gridBMapComp,
+                    ref (Entity<FixturesComponent, MapGridComponent, PhysicsComponent, TransformComponent> gridA,
+                        Transform gridAToWorldRigid,
+                        Matrix3x2 gridAToWorld,
+                        Matrix3x2 worldToGridA,
                         SharedMapSystem _map,
                         SharedPhysicsSystem _physicsSystem,
                         SharedTransformSystem xformSystem,
@@ -384,79 +405,88 @@ namespace Robust.Shared.Physics.Systems
                         EntityQuery<TransformComponent> xformQuery,
                         List<GridContactPair> output) tuple) =>
                 {
-                    if (tuple.grid.Owner == uid ||
-                    !tuple.xformQuery.TryGetComponent(uid, out var collidingXform))
+                    if (tuple.gridA.Owner == gridBUid ||
+                    !tuple.xformQuery.TryGetComponent(gridBUid, out var collidingXform))
                     {
                         return true;
                     }
 
                     // If the other entity is lower ID and also moved then let that handle the collision.
-                    if (tuple.grid.Owner.Id > uid.Id && tuple._physicsSystem.MovedGrids.Contains(uid))
+                    if (tuple.gridA.Owner.Id > gridBUid.Id && tuple._physicsSystem.MovedGrids.Contains(gridBUid))
                     {
                         return true;
                     }
 
-                    var (_, _, otherGridMatrix, otherGridInvMatrix) =  tuple.xformSystem.GetWorldPositionRotationMatrixWithInv(collidingXform);
-                    var otherGridBounds = otherGridMatrix.TransformBox(component.LocalAABB);
-                    var otherTransform = tuple._physicsSystem.GetPhysicsTransform(uid);
+                    var (_, _, gridBToWorld, worldToGridB) =  tuple.xformSystem.GetWorldPositionRotationMatrixWithInv(collidingXform);
+                    var gridBAabbInWorld = gridBToWorld.TransformBox(gridBMapComp.LocalAABB);
+                    // Same as gridBToWorld, just a rigid transform:
+                    var gridBToWorldRigid = tuple._physicsSystem.GetPhysicsTransform(gridBUid);
 
                     // Get Grid2 AABB in grid1 ref
-                    var aabb1 = tuple.grid.Comp2.LocalAABB.Intersect(tuple.invWorldMatrix.TransformBox(otherGridBounds));
+                    var intersectionAabbInGridA = tuple.gridA.Comp2.LocalAABB.Intersect(tuple.worldToGridA.TransformBox(gridBAabbInWorld));
 
                     // TODO: AddPair has a nasty check in there that's O(n) but that's also a general physics problem.
-                    var ourChunks = tuple._map.GetLocalMapChunks(tuple.grid.Owner, tuple.grid, aabb1);
-                    var physicsA = tuple.grid.Comp3;
-                    var physicsB = tuple.physicsQuery.GetComponent(uid);
-                    var fixturesB = tuple.fixturesQuery.Comp(uid);
+                    var gridAChunks = tuple._map.GetLocalMapChunks(tuple.gridA.Owner, tuple.gridA, intersectionAabbInGridA);
+                    var physicsA = tuple.gridA.Comp3;
+                    var physicsB = tuple.physicsQuery.GetComponent(gridBUid);
+                    var fixturesB = tuple.fixturesQuery.Comp(gridBUid);
 
                     // Only care about chunks on other grid overlapping us.
-                    while (ourChunks.MoveNext(out var ourChunk))
+                    while (gridAChunks.MoveNext(out var curChunkA))
                     {
-                        var ourChunkWorld =
-                            tuple.worldMatrix.TransformBox(
-                                ourChunk.CachedBounds.Translated(ourChunk.Indices * tuple.grid.Comp2.ChunkSize));
-                        var ourChunkOtherRef = otherGridInvMatrix.TransformBox(ourChunkWorld);
-                        var collidingChunks = tuple._map.GetLocalMapChunks(uid, component, ourChunkOtherRef);
+                        var chunkAAabbInWorld =
+                            tuple.gridAToWorld.TransformBox(
+                                curChunkA.CachedBounds.Translated(curChunkA.Indices * tuple.gridA.Comp2.ChunkSize));
+                        var chunkAAabbInGridB = worldToGridB.TransformBox(chunkAAabbInWorld);
+                        var gridBOverlaps = tuple._map.GetLocalMapChunks(gridBUid, gridBMapComp, chunkAAabbInGridB);
 
-                        while (collidingChunks.MoveNext(out var collidingChunk))
+                        while (gridBOverlaps.MoveNext(out var curChunkB))
                         {
-                            foreach (var ourId in ourChunk.Fixtures)
+                            foreach (var fixAId in curChunkA.Fixtures)
                             {
-                                var fixture = tuple.grid.Comp1.Fixtures[ourId];
+                                var fixtureA = tuple.gridA.Comp1.Fixtures[fixAId];
 
-                                for (var i = 0; i < fixture.Shape.ChildCount; i++)
+                                foreach (var fixBId in curChunkB.Fixtures)
                                 {
-                                    var fixAABB = fixture.Shape.ComputeAABB(tuple.transform, i);
+                                    var fixtureB = fixturesB.Fixtures[fixBId];
 
-                                    foreach (var otherId in collidingChunk.Fixtures)
+                                    // There's already a contact so ignore it.
+                                    // NOTE: fixture.Contacts is read-only here — AddPair is deferred to the
+                                    // sequential drain phase, so this dict won't change during the parallel job.
+                                    if (fixtureA.Contacts.ContainsKey(fixtureB))
+                                        continue;
+
+                                    bool addedPair = false;
+                                    for (var i = 0; i < fixtureA.Shape.ChildCount && !addedPair; i++)
                                     {
-                                        var otherFixture = fixturesB.Fixtures[otherId];
+                                        var shapeAAabbInWorld = fixtureA.Shape.ComputeAABB(tuple.gridAToWorldRigid, i);
 
-                                        // There's already a contact so ignore it.
-                                        // NOTE: fixture.Contacts is read-only here — AddPair is deferred to the
-                                        // sequential drain phase, so this dict won't change during the parallel job.
-                                        if (fixture.Contacts.ContainsKey(otherFixture))
-                                            break;
-
-                                        for (var j = 0; j < otherFixture.Shape.ChildCount; j++)
+                                        for (var j = 0; j < fixtureB.Shape.ChildCount && !addedPair; j++)
                                         {
-                                            var otherAABB = otherFixture.Shape.ComputeAABB(otherTransform, j);
+                                            var shapeBAabbInWorld = fixtureB.Shape.ComputeAABB(gridBToWorldRigid, j);
 
-                                            if (!fixAABB.Intersects(otherAABB)) continue;
+                                            if (!shapeAAabbInWorld.Intersects(shapeBAabbInWorld)) continue;
 
                                             var pair = new GridContactPair(
-                                                tuple.grid.Owner, uid,
+                                                tuple.gridA.Owner, gridBUid,
                                                 physicsA, physicsB,
-                                                tuple.grid.Comp4, collidingXform,
-                                                ourId, otherId,
-                                                fixture, otherFixture,
+                                                tuple.gridA.Comp4, collidingXform,
+                                                fixAId, fixBId,
+                                                fixtureA, fixtureB,
                                                 i, j);
 
                                             lock (tuple.output)
                                             {
                                                 tuple.output.Add(pair);
                                             }
-                                            break;
+
+                                            // Early out now and ignore every other i/j pair
+                                            addedPair = true;
+                                            // TODO: AddPair only handles a *single* contact between multiple
+                                            // fixtures, even if the contact is added for distinct child shapes i
+                                            // and j. Right now, there is only one child shape per fixture, but
+                                            // this code will fail to detect some collisions if this assumption is
+                                            // ever changed!
                                         }
                                     }
                                 }
@@ -644,7 +674,7 @@ namespace Robust.Shared.Physics.Systems
             if (_broadphaseQuery.TryGetComponent(map.Value, out var mapBroadphase))
                 callback((map.Value, mapBroadphase));
 
-            _mapManager.FindGridsIntersecting(map.Value,
+            _map.FindGridsIntersecting(map.Value,
                 aabb,
                 ref internalState,
                 static (
@@ -669,10 +699,11 @@ namespace Robust.Shared.Physics.Systems
             if (!_map.TryGetMap(mapId, out var map))
                 return;
 
+            // Use the same copy as the grids, as that is what gets written back to the caller's state.
             if (_broadphaseQuery.TryGetComponent(map.Value, out var mapBroadphase))
-                callback((map.Value, mapBroadphase), ref state);
+                callback((map.Value, mapBroadphase), ref internalState.state);
 
-            _mapManager.FindGridsIntersecting(map.Value,
+            _map.FindGridsIntersecting(map.Value,
                 aabb,
                 ref internalState,
                 static (
@@ -695,11 +726,11 @@ namespace Robust.Shared.Physics.Systems
 
         internal delegate void BroadphaseCallback<TState>(Entity<BroadphaseComponent> entity, ref TState state);
 
-        private record struct BroadphaseContactJob() : IParallelRobustJob
+        private sealed class BroadphaseContactJob : IParallelRobustJob
         {
             public SharedBroadphaseSystem System = default!;
             public SharedTransformSystem TransformSys = default!;
-            public IMapManager MapManager = default!;
+            public SharedMapSystem MapSys = default!;
 
             public EntityQuery<TransformComponent> XformQuery;
 
@@ -729,7 +760,7 @@ namespace Robust.Shared.Physics.Systems
                 var state = (System, proxy, worldAABB, Pairs);
 
                 // Get every broadphase we may be intersecting.
-                MapManager.FindGridsIntersecting(mapUid, worldAABB.Enlarged(broadphaseExpand), ref state,
+                MapSys.FindGridsIntersecting(mapUid, worldAABB.Enlarged(broadphaseExpand), ref state,
                     static (EntityUid uid, MapGridComponent _, ref (
                         SharedBroadphaseSystem system,
                         FixtureProxy proxy,

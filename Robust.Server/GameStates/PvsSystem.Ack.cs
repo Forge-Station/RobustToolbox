@@ -26,11 +26,14 @@ internal sealed partial class PvsSystem
         if (!PlayerData.TryGetValue(session, out var sessionData))
             return;
 
-        if (ackedTick <= sessionData.LastReceivedAck)
-            return;
+        lock (PendingAcks)
+        {
+            if (ackedTick <= sessionData.LastReceivedAck)
+                return;
 
-        sessionData.LastReceivedAck = ackedTick;
-        EnqueuePendingAck(session); // Forge-Change
+            sessionData.LastReceivedAck = ackedTick;
+            PendingAcks.Add(session);
+        }
     }
 
     /// <summary>
@@ -39,23 +42,21 @@ internal sealed partial class PvsSystem
     /// <param name="histogram"></param>
     private WaitHandle? ProcessQueuedAcks()
     {
-        _toAck.Clear(); // Forge-Change
-        _pendingAckBatch.Clear(); // Forge-Change
+        // ProcessDisconnections has already waited for the send job and this runs on the game thread too sooo.
+        // ReSharper disable InconsistentlySynchronizedField
+        if (PendingAcks.Count == 0)
+            return null;
 
-        while (TryDequeuePendingAck(out var session)) // Forge-Change
+        _toAck.Clear();
+
+        foreach (var session in PendingAcks)
         {
-            _pendingAckBatch.Add(session); // Forge-Change
+            if (session.Status != SessionStatus.Disconnected)
+                _toAck.Add(GetOrNewPvsSession(session));
         }
 
-        if (_pendingAckBatch.Count == 0) // Forge-Change
-            return null; // Forge-Change
-
-        foreach (var pendingSession in _pendingAckBatch) // Forge-Change
-        {
-            if (pendingSession.Status != SessionStatus.Disconnected) // Forge-Change
-                _toAck.Add(GetOrNewPvsSession(pendingSession)); // Forge-Change
-        }
-        _pendingAckBatch.Clear(); // Forge-Change
+        PendingAcks.Clear();
+        // ReSharper restore InconsistentlySynchronizedField
 
         if (!_async)
         {

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using Robust.Shared.Collections;
 using Robust.Shared.GameObjects;
 using Robust.Shared.GameStates;
 using Robust.Shared.Player;
@@ -22,107 +23,76 @@ internal sealed partial class PvsSystem
     /// <returns>New entity State for the given entity.</returns>
     private EntityState GetEntityState(ICommonSession? player, EntityUid entityUid, GameTick fromTick, MetaDataComponent meta)
     {
-        var changed = _componentChangeListPool.Get();
-        changed.Clear();
+        var changed = GetComponentChangeList(meta.NetComponents.Count);
 
         bool sendCompList = meta.LastComponentRemoved > fromTick;
-        HashSet<ushort>? netComps = null;
-        if (sendCompList)
-        {
-            netComps = _netComponentSetPool.Get();
-            netComps.Clear();
-        }
-        try
-        {
-            var stateEv = new ComponentGetState(player, fromTick);
-            var hasSession = player != null;
-            var attachedEntity = player?.AttachedEntity;
+        HashSet<ushort>? netComps = sendCompList ? GetNetComponentSet() : null;
+        var stateEv = new ComponentGetState(player, fromTick);
 
-            // Common case hot-path: no component removals since fromTick.
-            // This avoids the sendCompList branch inside the inner loop.
-            if (!sendCompList)
+        foreach (var (netId, component) in meta.NetComponents)
+        {
+            DebugTools.Assert(component.NetSyncEnabled);
+
+            if (component.Deleted || !component.Initialized)
             {
-                foreach (var (netId, component) in meta.NetComponents)
-                {
-                    DebugTools.Assert(component.NetSyncEnabled);
-
-                    if (component.Deleted || !component.Initialized)
-                    {
-                        Log.Error($"Entity manager returned deleted or uninitialized component of type {component.GetType()} on entity {ToPrettyString(entityUid)} while generating entity state data for {player?.Name ?? "replay"}");
-                        continue;
-                    }
-
-                    if (component.SendOnlyToOwner && hasSession && attachedEntity != entityUid)
-                        continue;
-
-                    if (component.LastModifiedTick <= fromTick)
-                        continue;
-
-                    if (component.SessionSpecific && hasSession && !EntityManager.CanGetComponentState(component, player!))
-                        continue;
-
-                    var state = ComponentState(entityUid, component, netId, ref stateEv);
-                    changed.Add(new ComponentChange(netId, state, component.LastModifiedTick));
-
-                    if (state != null)
-                        DebugTools.Assert(fromTick > component.CreationTick || state is not IComponentDeltaState);
-                }
+                Log.Error($"Entity manager returned deleted or uninitialized component of type {component.GetType()} on entity {ToPrettyString(entityUid)} while generating entity state data for {player?.Name ?? "replay"}");
+                continue;
             }
-            else
+
+            if (component.SendOnlyToOwner && player != null && player.AttachedEntity != entityUid)
+                continue;
+
+            if (component.LastModifiedTick <= fromTick)
             {
-                foreach (var (netId, component) in meta.NetComponents)
-                {
-                    DebugTools.Assert(component.NetSyncEnabled);
-
-                    if (component.Deleted || !component.Initialized)
-                    {
-                        Log.Error($"Entity manager returned deleted or uninitialized component of type {component.GetType()} on entity {ToPrettyString(entityUid)} while generating entity state data for {player?.Name ?? "replay"}");
-                        continue;
-                    }
-
-                    if (component.SendOnlyToOwner && hasSession && attachedEntity != entityUid)
-                        continue;
-
-                    if (component.LastModifiedTick <= fromTick)
-                    {
-                        if (!component.SessionSpecific || !hasSession || EntityManager.CanGetComponentState(component, player!))
-                            netComps!.Add(netId);
-                        continue;
-                    }
-
-                    if (component.SessionSpecific && hasSession && !EntityManager.CanGetComponentState(component, player!))
-                        continue;
-
-                    var state = ComponentState(entityUid, component, netId, ref stateEv);
-                    changed.Add(new ComponentChange(netId, state, component.LastModifiedTick));
-
-                    if (state != null)
-                        DebugTools.Assert(fromTick > component.CreationTick || state is not IComponentDeltaState);
-
+                if (sendCompList && (!component.SessionSpecific || player == null || EntityManager.CanGetComponentState(component, player)))
                     netComps!.Add(netId);
-                }
+                continue;
             }
 
-            DebugTools.Assert(meta.EntityLastModifiedTick >= meta.LastComponentRemoved);
-            DebugTools.Assert(GetEntity(meta.NetEntity) == entityUid);
-            return new EntityState(meta.NetEntity, changed, meta.EntityLastModifiedTick, netComps);
+            if (component.SessionSpecific && player != null && !EntityManager.CanGetComponentState(component, player))
+                continue;
+
+            var state = ComponentState(entityUid, component, netId, ref stateEv, out var excludeReplays);
+
+            if (state is IComponentDeltaState && fromTick <= component.CreationTick)
+            {
+                var fullStateEv = new ComponentGetState(player, GameTick.Zero);
+                state = ComponentState(entityUid, component, netId, ref fullStateEv, out excludeReplays);
+            }
+
+            if (excludeReplays && player == null)
+                continue;
+
+            changed.Add(new ComponentChange(netId, state, component.LastModifiedTick));
+
+            if (state != null)
+            {
+                DebugTools.Assert(fromTick > component.CreationTick || state is not IComponentDeltaState,
+                    $"Expected full state for {ToPrettyString(entityUid)} / {EntityManager.ComponentFactory.CompName(component.GetType())}; got {state.GetType().Name}. From={fromTick}, event from={stateEv.FromTick}, creation={component.CreationTick}, modified={component.LastModifiedTick}.");
+            }
+
+            if (sendCompList)
+                netComps!.Add(netId);
         }
-        catch
-        {
-            _componentChangeListPool.Return(changed);
-            if (netComps != null)
-                _netComponentSetPool.Return(netComps);
-            throw;
-        }
+
+        DebugTools.Assert(meta.EntityLastModifiedTick >= meta.LastComponentRemoved);
+        DebugTools.Assert(GetEntity(meta.NetEntity) == entityUid);
+        var entState = new EntityState(meta.NetEntity, changed, meta.EntityLastModifiedTick, netComps);
+
+        return entState;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private IComponentState? ComponentState(EntityUid uid, IComponent comp, ushort netId, ref ComponentGetState stateEv)
+    private IComponentState? ComponentState(EntityUid uid, IComponent comp, ushort netId, ref ComponentGetState stateEv, out bool excludeReplays)
     {
         DebugTools.Assert(comp.NetSyncEnabled, $"Attempting to get component state for an un-synced component: {comp.GetType()}");
+        // Reset the ComponentGetState data.
         stateEv.State = null;
+        stateEv.ExcludeReplays = false;
+
         _getStateHandlers![netId]?.Invoke(uid, comp, ref Unsafe.As<ComponentGetState, EntityEventBus.Unit>(ref stateEv));
+
         var state = stateEv.State;
+        excludeReplays = stateEv.ExcludeReplays;
         return state;
     }
 
@@ -132,39 +102,30 @@ internal sealed partial class PvsSystem
     private EntityState GetFullEntityState(ICommonSession player, EntityUid entityUid, MetaDataComponent meta)
     {
         var bus = EntityManager.EventBusInternal;
-        var changed = _componentChangeListPool.Get();
-        changed.Clear();
+        var changed = GetComponentChangeList(meta.NetComponents.Count);
         var stateEv = new ComponentGetState(player, GameTick.Zero);
 
-        var netComps = _netComponentSetPool.Get();
-        netComps.Clear();
+        HashSet<ushort> netComps = GetNetComponentSet();
 
-        try
+        foreach (var (netId, component) in meta.NetComponents)
         {
-            foreach (var (netId, component) in meta.NetComponents)
-            {
-                DebugTools.Assert(component.NetSyncEnabled);
+            DebugTools.Assert(component.NetSyncEnabled);
 
-                if (component.SendOnlyToOwner && player.AttachedEntity != entityUid)
-                    continue;
+            if (component.SendOnlyToOwner && player.AttachedEntity != entityUid)
+                continue;
 
-                if (component.SessionSpecific && !EntityManager.CanGetComponentState(bus, component, player))
-                    continue;
+            if (component.SessionSpecific && !EntityManager.CanGetComponentState(bus, component, player))
+                continue;
 
-                var state = ComponentState(entityUid, component, netId, ref stateEv);
-                DebugTools.Assert(state is not IComponentDeltaState);
-                changed.Add(new ComponentChange(netId, state, component.LastModifiedTick));
-                netComps.Add(netId);
-            }
-
-            return new EntityState(meta.NetEntity, changed, meta.EntityLastModifiedTick, netComps);
+            var state = ComponentState(entityUid, component, netId, ref stateEv, out _);
+            DebugTools.Assert(state is not IComponentDeltaState);
+            changed.Add(new ComponentChange(netId, state, component.LastModifiedTick));
+            netComps.Add(netId);
         }
-        catch
-        {
-            _componentChangeListPool.Return(changed);
-            _netComponentSetPool.Return(netComps);
-            throw;
-        }
+
+        var entState = new EntityState(meta.NetEntity, changed, meta.EntityLastModifiedTick, netComps);
+
+        return entState;
     }
 
     /// <summary>
@@ -177,9 +138,9 @@ internal sealed partial class PvsSystem
         var fromTick = pvsSession.FromTick;
 
         var toSend = _uidSetPool.Get();
+        var chunkStates = new ValueList<EntityState>();
         DebugTools.Assert(toSend.Count == 0);
         bool enumerateAll = false;
-        var fullEnumerationReason = "none";
         DebugTools.AssertEqual(toTick, _gameTiming.CurTick);
         DebugTools.Assert(toTick > fromTick);
 
@@ -188,40 +149,21 @@ internal sealed partial class PvsSystem
         if (session == null)
         {
             enumerateAll = fromTick == GameTick.Zero;
-            if (enumerateAll)
-                fullEnumerationReason = "replay_full";
         }
         else if (!_seenAllEnts.Contains(session))
         {
             enumerateAll = true;
             fromTick = GameTick.Zero;
-            fullEnumerationReason = "session_not_seen";
         }
 
         if (toTick.Value - fromTick.Value > DirtyBufferSize)
         {
             // Fall back to enumerating over all entities.
             enumerateAll = true;
-            fullEnumerationReason = "ack_lag_over_buffer";
         }
 
         if (enumerateAll)
         {
-            PvsFullEnumerationCounter.WithLabels(fullEnumerationReason).Inc();
-
-            if (fullEnumerationReason == "ack_lag_over_buffer" && session != null)
-            {
-                var ackLag = toTick.Value - pvsSession.LastReceivedAck.Value;
-                Log.Debug(
-                    "PVS full-entity enumeration due to ack lag. Session={0}, AckLagTicks={1}, DirtyBufferSize={2}, FromTick={3}, ToTick={4}, RequestedFull={5}",
-                    session,
-                    ackLag,
-                    DirtyBufferSize,
-                    fromTick,
-                    toTick,
-                    pvsSession.RequestedFull);
-            }
-
             var query = AllEntityQuery<MetaDataComponent>();
             while (query.MoveNext(out var uid, out var md))
             {
@@ -230,7 +172,10 @@ internal sealed partial class PvsSystem
                 if (md.EntityLastModifiedTick <= fromTick)
                     continue;
 
-                var state = GetEntityState(session, uid, fromTick, md);
+                // Full-state requests must include implicit prototype-backed component data, not just deltas.
+                var state = pvsSession.RequestedFull && session != null
+                    ? GetFullEntityState(session, uid, md)
+                    : GetEntityState(session, uid, fromTick, md);
 
                 if (state.Empty)
                 {
@@ -242,7 +187,7 @@ Metadata last modified: {md.LastModifiedTick}
 Transform last modified: {Transform(uid).LastModifiedTick}");
                 }
 
-                pvsSession.States.Add(state);
+                AddOrderedState(pvsSession, state, md, ref chunkStates);
             }
         }
         else
@@ -275,10 +220,11 @@ Entity: {ToPrettyString(uid)}
 Last modified: {md.EntityLastModifiedTick}
 Metadata last modified: {md.LastModifiedTick}
 Transform last modified: {Transform(uid).LastModifiedTick}");
+                        ReturnEntityState(state);
                         continue;
                     }
 
-                    pvsSession.States.Add(state);
+                    AddOrderedState(pvsSession, state, md, ref chunkStates);
                 }
 
                 foreach (var uid in dirty)
@@ -294,11 +240,32 @@ Transform last modified: {Transform(uid).LastModifiedTick}");
 
                     var state = GetEntityState(session, uid, fromTick, md);
                     if (!state.Empty)
-                        pvsSession.States.Add(state);
+                        AddOrderedState(pvsSession, state, md, ref chunkStates);
+                    else
+                        ReturnEntityState(state);
                 }
             }
         }
 
+        pvsSession.States.AddRange(chunkStates);
         _uidSetPool.Return(toSend);
+    }
+
+    private static void AddOrderedState(
+        PvsSession pvsSession,
+        EntityState state,
+        MetaDataComponent meta,
+        ref ValueList<EntityState> chunkStates)
+    {
+        if ((meta.Flags & MetaDataFlags.ChunkEntity) != 0)
+        {
+            chunkStates.Add(state);
+            return;
+        }
+
+        // Chunk entities are nullspace entities, so their root relationship is not captured by the client's
+        // transform-parent state sort. Keep all-game-state emission consistent with PVS chunk emission: roots first,
+        // attached chunk entities second.
+        pvsSession.States.Add(state);
     }
 }
