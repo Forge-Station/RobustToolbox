@@ -768,7 +768,7 @@ public class Generator : IIncrementalGenerator
         }
 
         if (definition.GetFirstDataDefinitionBaseType() is { } baseType)
-            builder.AppendLine($"{baseType.ToDisplayString()}.Validate(nodes, node, serialization, context);");
+            builder.AppendLine($"global::{baseType.ToDisplayString()}.Validate(nodes, node, serialization, context);");
 
         return $$"""
             public static void Validate(Dictionary<string, ValidationNode> nodes, MappingDataNode node, ISerializationManager serialization, ISerializationContext? context = null)
@@ -849,7 +849,7 @@ public class Generator : IIncrementalGenerator
         {
             var baseCopy = definition.IsDataDefinition(definition.Type.BaseType, out _)
                 ? $$"""
-                      var definitionCast = ({{definition.Type.BaseType!.ToDisplayString()}})target;
+                      var definitionCast = (global::{{definition.Type.BaseType!.ToDisplayString()}})target;
                       base.Copy(ref definitionCast, serialization, hookCtx, context);
                       target = ({{definition.GenericTypeName}})definitionCast;
                   """
@@ -932,8 +932,8 @@ public class Generator : IIncrementalGenerator
         {
             var baseRead = definition.IsDataDefinition(definition.Type.BaseType, out _)
                 ? $$"""
-                      var definitionCast = ({{definition.Type.BaseType!.ToDisplayString()}})target;
-                      {{definition.Type.BaseType!.ToDisplayString()}}.Read(ref definitionCast, mappingDataNode, serialization, hookCtx, context);
+                      var definitionCast = (global::{{definition.Type.BaseType!.ToDisplayString()}})target;
+                      global::{{definition.Type.BaseType!.ToDisplayString()}}.Read(ref definitionCast, mappingDataNode, serialization, hookCtx, context);
                       target = ({{definition.GenericTypeName}})definitionCast;
                   """
                 : string.Empty;
@@ -962,8 +962,8 @@ public class Generator : IIncrementalGenerator
         {
             var baseRead = definition.IsDataDefinition(definition.Type.BaseType, out _)
                 ? $$"""
-                      var definitionCast = ({{definition.Type.BaseType!.ToDisplayString()}})target;
-                      {{definition.Type.BaseType!.ToDisplayString()}}.Read(ref definitionCast, mappingDataNode, serialization, hookCtx, context);
+                      var definitionCast = (global::{{definition.Type.BaseType!.ToDisplayString()}})target;
+                      global::{{definition.Type.BaseType!.ToDisplayString()}}.Read(ref definitionCast, mappingDataNode, serialization, hookCtx, context);
                       target = ({{definition.GenericTypeName}})definitionCast;
                   """
                 : string.Empty;
@@ -1125,7 +1125,7 @@ public class Generator : IIncrementalGenerator
 
         if (definition.GetFirstDataDefinitionBaseType() is { } baseType)
         {
-            var baseTypeName = baseType.ToDisplayString();
+            var baseTypeName = "global::" + baseType.ToDisplayString();
             builder.AppendLine(
                 $"{baseTypeName}.Write(obj, mapping, serialization, context, alwaysWrite, defaultValues);");
         }
@@ -1151,7 +1151,7 @@ public class Generator : IIncrementalGenerator
         if (definition.GetFirstDataDefinitionBaseType() is { } baseType)
         {
             builder.AppendLine($$"""
-                if (!{{baseType.ToDisplayString()}}.AreEqual(left, right, serialization, context))
+                if (!global::{{baseType.ToDisplayString()}}.AreEqual(left, right, serialization, context))
                     return false;
                 """);
         }
@@ -1274,7 +1274,7 @@ public class Generator : IIncrementalGenerator
 
         if (definition.GetFirstDataDefinitionBaseType() is { } baseType)
             builder.AppendLine(
-                $"{baseType.ToDisplayString()}.GetFieldDefinitions(instance, fields, [{string.Join(", ", fieldTags)}]);");
+                $"global::{baseType.ToDisplayString()}.GetFieldDefinitions(instance, fields, [{string.Join(", ", fieldTags)}]);");
 
         var instance = definition.Type.IsAbstract
             ? string.Empty
