@@ -54,6 +54,34 @@ END TEMPLATE-->
 *None yet*
 
 
+## 298.0.4
+
+### New features
+
+* Made `WordWrap` public.
+
+
+## 298.0.3
+
+### New features
+
+* Made `WordWrap` public.
+
+
+## 298.0.2
+
+### New features
+
+* Made `WordWrap` public.
+
+
+## 298.0.1
+
+### New features
+
+* Made `WordWrap` public.
+
+
 ## 298.0.0
 
 ### Breaking changes
